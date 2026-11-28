@@ -122,11 +122,14 @@ static void draw_priority_crosswalks(const PriorityTracker* tracker, Camera3D ca
     rlEnd();
 }
 
-static void draw_priority_rules(const Drive* env, bool* owed_priority, Camera3D camera) {
-    memset(owed_priority, 0, env->num_objects * sizeof(*owed_priority));
+static void draw_priority_rules(Drive* env, uint8_t* highlights, Camera3D camera) {
+    memset(highlights, HIGHLIGHT_NONE, env->num_objects * sizeof(*highlights));
     if (!env->priority_tracker) return;
     for (int i = 0; i < env->priority_tracker->crosswalk_debt_count; i++)
-        owed_priority[env->priority_tracker->crosswalk_debts[i].blocker] = true;
+        highlights[env->priority_tracker->crosswalk_debts[i].blocker] = HIGHLIGHT_PRIORITY_CONFLICT;
+    if (env->priority_tracker->junction_blockers)
+        for (int actor = 0; actor < env->num_objects; actor++)
+            if (env->priority_tracker->junction_blockers[actor]) highlights[actor] = HIGHLIGHT_PRIORITY_CONFLICT;
     static const Color gate_colors[] = {
         [PRIORITY_YIELD] = RED,
         [PRIORITY_MAIN] = GREEN,
@@ -135,11 +138,11 @@ static void draw_priority_rules(const Drive* env, bool* owed_priority, Camera3D 
     };
     const Color shade = Fade(YELLOW, 0.25f);
     draw_priority_crosswalks(env->priority_tracker, camera, shade);
+    PriorityViewArea areas[PRIORITY_AREAS];
+    int area_count = 0;
     for (size_t index = 0; index < PRIORITY_AREAS; index++) {
         const PriorityAreaState* area = &env->priority_tracker->areas[index];
         if (!area->enabled) continue;
-        for (int i = 0; i < area->debt_count; i++)
-            owed_priority[area->debts[i].blocker] = true;
         const PriorityShape* shape = &priority_shapes[index];
         const PriorityPoint* vertices = priority_vertices + shape->vertex;
         Vector3 origin = {vertices[0].x, vertices[0].y, 0};
@@ -148,12 +151,15 @@ static void draw_priority_rules(const Drive* env, bool* owed_priority, Camera3D 
             Vector3 next = {vertices[vertex + 1].x, vertices[vertex + 1].y, 0};
             DrawTriangle3D(origin, next, current, shade);
         }
+        int signed_yield = 0;
         for (int idx = shape->gate; idx < shape->gate + shape->gates; idx++) {
             const PriorityGate* gate = &priority_gates[idx];
             int role = priority_role(env, idx);
+            if (role == PRIORITY_YIELD && !shape->ring_points) signed_yield = 1;
             if (!shape->ring_points || role != PRIORITY_MAIN)
                 draw_priority_gate(gate->x, gate->y, gate->dx, gate->dy, gate_colors[role]);
         }
+        areas[area_count++] = (PriorityViewArea){index, signed_yield};
         for (int i = shape->loop; i < shape->loop + shape->loops; i++) {
             const PriorityLoop* loop = &priority_loops[i];
             const PriorityPoint* p = priority_loop_vertices + loop->vertex;
@@ -162,6 +168,7 @@ static void draw_priority_rules(const Drive* env, bool* owed_priority, Camera3D 
             }
         }
     }
+    if (area_count) highlight_main_road_approaches(env, areas, area_count, highlights);
 }
 
 static void draw_ttc_trajectories(Drive* env) {
@@ -218,7 +225,7 @@ void renderTopDownView(Drive* env, Client* client, float map_height, int obs, in
     ClearBackground(road);
     BeginMode3D(camera);
     rlEnableDepthTest();
-    if (client->owed_priority) draw_priority_rules(env, client->owed_priority, camera);
+    if (client->priority_highlights) draw_priority_rules(env, client->priority_highlights, camera);
 
     // Draw human replay trajectories if enabled
     if(log_trajectories){
@@ -482,8 +489,8 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
         printf("Recording topdown view...\n");
         const char* show_priority_rules = getenv("SHOW_PRIORITY_RULES");
         if (show_priority_rules && strcmp(show_priority_rules, "1") == 0 && env.priority_tracker) {
-            client->owed_priority = calloc(env.num_objects, sizeof(*client->owed_priority));
-            if (!client->owed_priority && env.num_objects) abort();
+            client->priority_highlights = calloc(env.num_objects, sizeof(*client->priority_highlights));
+            if (!client->priority_highlights && env.num_objects) abort();
         }
         for (int i = 0; i <= frame_count; i++) {
             if (i % frame_skip == 0) {
@@ -514,7 +521,7 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
     CloseWindow();
 
     // Clean up resources
-    free(client->owed_priority);
+    free(client->priority_highlights);
     free(client);
     free_allocated(&env);
     torch_model_free(net);
