@@ -1,10 +1,25 @@
-"""Checkpoint-preserving execution of Wayformer's repeated padding tokens.
+"""Packed, variable-length execution of Wayformer on B200 (exact w.r.t. the dense model).
 
-Padding is *not* masked in the original model. A run of n identical tokens can
-instead be represented once, adding log(n) to its key's attention score in
-every encoder and decoder layer. Layer norms and MLPs operate independently
-on tokens, so this also preserves parameter gradients. No positional encoding
-or dropout is present in Wayformer.
+Padding is *not* masked in the original model. A run of n identical padding
+tokens is instead represented once, adding log(n) to its key's attention score
+(a representative with n == 0 is dropped). Every scene keeps its four ego
+tokens, its real map and vehicle tokens and at most two padding
+representatives. Scenes are concatenated without padding; attention runs over
+cu_seqlens boundaries. Layer norms and MLPs act on tokens independently, so
+outputs and parameter gradients match the dense model up to rounding.
+
+Per scene the token order is: 4 ego tokens, `maps` map tokens, `vehicles`
+vehicle tokens, the map-padding representative (if maps < 200), then the
+vehicle-padding representative (if vehicles < 63). Attention is permutation
+equivariant and Wayformer has no positional encoding, so order is free.
+
+The decoder's single query attends to the encoded tokens. Its scores are
+linear in the (final-normed) tokens, q_h . (Wk_h e + bk_h) = e . u_h + const,
+and its values are linear too, so it is computed as softmax pooling of e
+followed by the value projection (see wayformer_pool.py).
+
+The dense PyTorch implementation in pufferlib/ocean/torch.py remains the
+reference and the fallback for other devices, dtypes and eager calls.
 """
 
 import functools
@@ -12,94 +27,40 @@ import functools
 import torch
 from torch.nn import functional as F
 
+VEHICLES, MAPS = 63, 200
+MAX_TOKENS = 4 + MAPS + VEHICLES
 
-CAPACITIES = (64, 96, 128, 160, 192, 224, 272)
 
-
-def prepare_batch(observations, ego_dim):
-    valid = observations[:, ego_dim : ego_dim + 263 * 7].reshape(-1, 263, 7).ne(0).any(-1)
-    vehicles = valid[:, :63].sum(-1)
-    maps = valid[:, 63:].sum(-1)
-    vehicle_positions = torch.arange(63, device=observations.device)
-    map_positions = torch.arange(200, device=observations.device)
-    holes = (valid[:, :63] & (vehicle_positions >= vehicles[:, None])).any() | (
-        valid[:, 63:] & (map_positions >= maps[:, None])
+def prepare(observations, ego_dim):
+    """Per-scene token counts and boundaries; info = (total tokens, padding holes)."""
+    B = observations.size(0)
+    valid = observations[:, ego_dim : ego_dim + (VEHICLES + MAPS) * 7].reshape(B, VEHICLES + MAPS, 7).ne(0).any(-1)
+    vehicles = valid[:, :VEHICLES].sum(-1)
+    maps = valid[:, VEHICLES:].sum(-1)
+    vehicle_positions = torch.arange(VEHICLES, device=observations.device)
+    map_positions = torch.arange(MAPS, device=observations.device)
+    # Packing assumes valid tokens form a prefix; anything else uses the dense path.
+    holes = (valid[:, :VEHICLES] & (vehicle_positions >= vehicles[:, None])).any() | (
+        valid[:, VEHICLES:] & (map_positions >= maps[:, None])
     ).any()
-    # Four ego tokens plus one representative of each kind of padding.
-    capacity = torch.tensor(CAPACITIES, device=observations.device)
-    buckets = torch.searchsorted(capacity, maps + vehicles + 6)
-    order = buckets.argsort()
-    info = torch.stack([(buckets == i).sum() for i in range(len(CAPACITIES))] + [holes.long()])
-    counts = torch.stack([maps, vehicles], -1)
-    return order, info, counts
+    n = maps + vehicles + (maps < MAPS).long() + (vehicles < VEHICLES).long() + 4
+    cu = F.pad(n.cumsum(0), (1, 0))
+    info = torch.stack([cu[-1], holes.long()])
+    return cu.int(), maps, vehicles, info
 
 
-def forward_group(model, observations, counts, capacity, fast_attention=False):
-    """Run a group with trailing padding; counts are (map, vehicle) per scene."""
+def packed_forward(model, observations, cu, maps, vehicles, total):
+    from pufferlib.ocean.drive.wayformer_embed import embed
+    from pufferlib.ocean.drive.wayformer_mlp import fused_ln_mlp
+    from pufferlib.ocean.drive.wayformer_pool import attn_pool
+    from pufferlib.ocean.drive.wayformer_varlen_attention import varlen_attention
+
     encoder, decoder = model.encoder, model.decoder
-    batch = observations.size(0)
-    width = decoder.hidden_dim
     ego_dim = encoder.ego_dim
+    B = observations.size(0)
+    width = decoder.hidden_dim
+
     ego = observations[:, :ego_dim]
-    maps, vehicles = counts[:, :1], counts[:, 1:]
-    position = torch.arange(capacity - 4, device=observations.device)[None, :]
-    # Original token ordering is 200 maps, 63 vehicles, then four ego tokens.
-    indices = torch.where(
-        position < maps,
-        position,
-        torch.where(
-            position < maps + vehicles,
-            200 + position - maps,
-            torch.where(
-                position == maps + vehicles,
-                maps.clamp_max(199),
-                torch.where(position == maps + vehicles + 1, 200 + vehicles.clamp_max(62), 0),
-            ),
-        ),
-    )
-    multiplicity = torch.where(
-        position < maps + vehicles,
-        1,
-        torch.where(
-            position == maps + vehicles,
-            200 - maps,
-            torch.where(position == maps + vehicles + 1, 63 - vehicles, 0),
-        ),
-    )
-    multiplicity = torch.cat([multiplicity, torch.ones_like(counts[:, :1]).expand(-1, 4)], dim=1)
-    bias_dtype = torch.float64 if observations.dtype == torch.float64 else torch.float32
-    key_bias = multiplicity.to(bias_dtype).log()[:, None, None, :]
-
-    is_map = indices < 200
-    start = torch.where(is_map, ego_dim + 441 + 7 * indices, ego_dim + 7 * (indices - 200))
-    features = start[:, :, None] + torch.arange(7, device=observations.device)
-    raw = observations.gather(1, features.reshape(batch, -1)).reshape(batch, capacity - 4, 7)
-    category = torch.where(is_map, raw[:, :, 6], 0).long()
-    map_data = torch.cat([raw[:, :, :6], F.one_hot(category, 8)], dim=-1)
-
-    # One linear operation with disjoint feature columns retains both original
-    # projections and biases. This avoids computing both projections per token.
-    map_projection, vehicle_projection = encoder.map_proj[0], encoder.vehicle_proj[0]
-    object_data = torch.cat(
-        [
-            torch.where(is_map[:, :, None], map_data, 0),
-            torch.where(is_map[:, :, None], 0, raw),
-            is_map[:, :, None],
-            (~is_map)[:, :, None],
-        ],
-        dim=-1,
-    )
-    projection_weight = torch.cat(
-        [
-            map_projection.weight,
-            vehicle_projection.weight,
-            map_projection.bias[:, None],
-            vehicle_projection.bias[:, None],
-        ],
-        dim=-1,
-    )
-    objects = F.relu(F.linear(object_data, projection_weight))
-
     reward = ego[:, encoder.reward_pref_indices]
     ego_tokens = torch.stack(
         [
@@ -110,35 +71,53 @@ def forward_group(model, observations, counts, capacity, fast_attention=False):
         ],
         dim=1,
     )
-    x = torch.cat([objects, ego_tokens], dim=1)
     gamma, beta = encoder.reward_film(reward).chunk(2, dim=-1)
-    x = x * (1 + gamma[:, None, :]) + beta[:, None, :]
+    # Map (14 inputs) and vehicle (7 inputs) projections with their biases as
+    # indicator columns; the embedding kernel builds each token's input row.
+    map_projection, vehicle_projection = encoder.map_proj[0], encoder.vehicle_proj[0]
+    weight = torch.cat(
+        [map_projection.weight, vehicle_projection.weight, map_projection.bias[:, None], vehicle_projection.bias[:, None]],
+        dim=-1,
+    )
+    weight = F.pad(weight, (0, 32 - weight.size(1)))
+    x, bias = embed(observations, cu, maps, vehicles, weight, ego_tokens, 1 + gamma, beta, total, ego_dim)
+
     for block in encoder.blocks:
-        x = x + model._attention(
-            block.attn,
-            block.layer_norm1(x),
-            key_bias=key_bias,
-            use_fast=fast_attention,
-        )
-        if fast_attention:
-            from pufferlib.ocean.drive.wayformer_mlp import fused_mlp
+        attn = block.attn
+        heads = attn.num_heads
+        # Fold the LayerNorm affine and the projection bias into the weight:
+        # qkv = [xhat, 1] @ [W * gamma, b + W @ beta]^T. Parameter gradients
+        # follow from autograd on these small tensors, so no [T, C] reduction
+        # for the bias or the affine parameters is needed.
+        ln = block.layer_norm1
+        xhat = F.layer_norm(x, (width,), None, None, ln.eps).to(torch.bfloat16)
+        xhat = torch.cat([xhat, xhat.new_ones(total, 16)], dim=-1)
+        w = attn.in_proj_weight.float()
+        folded = torch.cat([w * ln.weight.float(), (attn.in_proj_bias.float() + w @ ln.bias.float())[:, None],
+                            w.new_zeros(w.size(0), 15)], dim=-1)
+        qkv = F.linear(xhat, folded)
+        o = varlen_attention(qkv.reshape(total, 3, heads, width // heads), bias, cu, MAX_TOKENS)
+        x = x + F.linear(o.reshape(total, width), attn.out_proj.weight, attn.out_proj.bias)
+        x = fused_ln_mlp(x, block.layer_norm2.weight, block.layer_norm2.bias, block.mlp[0].weight, block.mlp[0].bias,
+                         block.mlp[2].weight, block.mlp[2].bias)
+    # encoder.final_norm (no affine) is applied inside attn_pool.
+    encoded = x.to(torch.bfloat16)
 
-            x = fused_mlp(block.layer_norm2(x), block.mlp, x)
-        else:
-            x = x + block.mlp(block.layer_norm2(x))
-    encoded = encoder.final_norm(x)
-
-    x = decoder.seed.expand(batch, -1, -1)
+    y = decoder.seed.reshape(1, width).expand(B, width)
     for block in decoder.blocks:
-        x = x + model._attention(
-            block.attn,
-            block.layer_norm1(x),
-            encoded,
-            key_bias=key_bias,
-            use_fast=fast_attention,
-        )
-        x = x + block.mlp(block.layer_norm2(x))
-    return decoder.decode_actions(decoder.final_norm(x).reshape(batch, width))
+        attn = block.attn
+        heads = attn.num_heads
+        head_dim = width // heads
+        query = F.linear(block.layer_norm1(y), attn.in_proj_weight[:width], attn.in_proj_bias[:width]).float()
+        key_weight = attn.in_proj_weight[width : 2 * width].float().reshape(heads, head_dim, width)
+        u = torch.einsum("bhd,hdc->bhc", query.reshape(B, heads, head_dim), key_weight) * head_dim**-0.5
+        pooled = attn_pool(encoded, u, bias, cu)  # [B, heads, width] fp32
+        value_weight = attn.in_proj_weight[2 * width :].reshape(heads, head_dim, width)
+        value_bias = attn.in_proj_bias[2 * width :].reshape(heads, head_dim)
+        o = torch.einsum("bhc,hdc->bhd", pooled.to(value_weight.dtype), value_weight) + value_bias
+        y = y + F.linear(o.reshape(B, width), attn.out_proj.weight, attn.out_proj.bias)
+        y = y + block.mlp(block.layer_norm2(y))
+    return decoder.decode_actions(decoder.final_norm(y).reshape(B, width))
 
 
 def _dense(model, observations):
@@ -149,76 +128,56 @@ def _dense(model, observations):
 def _compiled_functions():
     # These functions take the model explicitly: deepcopy and state_dict never
     # retain a compiled closure referring to a different model's parameters.
-    return (
-        torch.compile(prepare_batch, dynamic=True),
-        torch.compile(_dense, dynamic=True),
-    )
+    return torch.compile(prepare, dynamic=True), torch.compile(_dense, dynamic=True)
 
 
-@functools.lru_cache(maxsize=3 * len(CAPACITIES))
-def _compiled_group(capacity, mode):
-    def run(model, observations, counts):
-        return forward_group(model, observations, counts, capacity, True)
+@functools.lru_cache(maxsize=None)
+def _compiled_packed(mode):
+    def run(model, observations, cu, maps, vehicles, total):
+        return packed_forward(model, observations, cu, maps, vehicles, total)
 
-    # Dynamo caches by Python code object, not function instance. Give each
-    # capacity/mode its own cache so small/large batch specializations cannot
-    # exhaust the default eight-variant limit across all seven capacities.
-    # Only code metadata/identity changes; the executable instructions are
-    # identical. The closure retains a capacity, never model parameters.
-    name = f"wayformer_{mode}_{capacity}"
+    # Separate Dynamo caches per mode (training / rollout / anchor), so grad and
+    # no-grad specializations never compete for one code object's cache.
+    name = f"wayformer_packed_{mode}"
     run.__code__ = run.__code__.replace(co_name=name)
     run.__name__ = run.__qualname__ = name
     return torch.compile(run, dynamic=True)
 
 
-@torch.compiler.disable
-def compact_forward(model, observations):
-    prepare, dense = _compiled_functions()
-    # Autocast selects the compute dtype even when the stored weights are BF16.
+def supported(model, observations):
     compute_dtype = (
         torch.get_autocast_dtype("cuda")
         if torch.is_autocast_enabled("cuda")
         else model.encoder.map_proj[0].weight.dtype
     )
     blocks = [*model.encoder.blocks, *model.decoder.blocks]
-    if (
-        torch.cuda.get_device_capability(observations.device) != (10, 0)
-        or observations.dtype != torch.bfloat16
-        or compute_dtype != torch.bfloat16
-        or any(block.attn.dropout != 0 for block in blocks)
-    ):
-        return dense(model, observations)
+    return (
+        torch.cuda.get_device_capability(observations.device) == (10, 0)
+        and observations.dtype == torch.bfloat16
+        and compute_dtype == torch.bfloat16
+        and model.decoder.hidden_dim == 128
+        and all(block.attn.num_heads == 4 and block.attn.dropout == 0 for block in blocks)
+        and model.encoder.final_norm.weight is None
+        and model.encoder.final_norm.eps == 1e-5
+        # The fused LayerNorm + MLP kernels are specialized for 128 -> 512 -> 128 with ReLU.
+        and all(
+            block.layer_norm2.eps == 1e-5
+            and block.mlp[0].out_features == 512
+            and isinstance(block.mlp[1], torch.nn.ReLU)
+            for block in model.encoder.blocks
+        )
+    )
 
-    order, info, counts = prepare(observations, model.encoder.ego_dim)
-    # One host transfer provides the seven group sizes and validates the
-    # trailing-zero assumption. Unusual layouts retain the dense execution.
-    *sizes, holes = info.tolist()
-    if holes or sum(size * cap for size, cap in zip(sizes, CAPACITIES)) >= observations.size(0) * 267 * 0.85:
+
+@torch.compiler.disable
+def compact_forward(model, observations):
+    prepare_fn, dense = _compiled_functions()
+    if not supported(model, observations):
         return dense(model, observations)
-    sorted_observations = observations[order]
-    sorted_counts = counts[order]
+    cu, maps, vehicles, info = prepare_fn(observations, model.encoder.ego_dim)
+    # One host transfer provides the token count and validates the prefix layout.
+    total, holes = info.tolist()
+    if holes:
+        return dense(model, observations)
     mode = "training" if torch.is_grad_enabled() else ("rollout" if model.decoder.seed.requires_grad else "anchor")
-    actions, values = [], []
-    start = 0
-    for size, capacity in zip(sizes, CAPACITIES):
-        if size:
-            group_observations = sorted_observations[start : start + size]
-            group_counts = sorted_counts[start : start + size]
-            if size == 1:
-                # Dynamo specializes singleton dimensions. One unused duplicate
-                # keeps the group batch dimension dynamic without an extra
-                # compiled variant; its output contributes no parameter gradient.
-                group_observations = group_observations.repeat(2, 1)
-                group_counts = group_counts.repeat(2, 1)
-            logits, value = _compiled_group(capacity, mode)(
-                model,
-                group_observations,
-                group_counts,
-            )
-            actions.append(torch.cat(logits, dim=-1)[:size])
-            values.append(value[:size])
-        start += size
-    inverse = order.argsort()
-    logits = torch.cat(actions)[inverse]
-    value = torch.cat(values)[inverse]
-    return logits.split(model.decoder.action_dim, dim=-1), value
+    return _compiled_packed(mode)(model, observations, cu, maps, vehicles, total)

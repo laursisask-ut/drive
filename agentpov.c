@@ -15,7 +15,7 @@
 #include <rlgl.h>
 #include <lz4.h>
 
-#define DISPLAY_REWARD_COMPONENT_COUNT 8
+#define DISPLAY_REWARD_COMPONENT_COUNT 12
 #define DISPLAY_ACTION_COMPONENT_COUNT 2
 
 static const char *DISPLAY_REWARD_LABELS[DISPLAY_REWARD_COMPONENT_COUNT] = {
@@ -27,6 +27,10 @@ static const char *DISPLAY_REWARD_LABELS[DISPLAY_REWARD_COMPONENT_COUNT] = {
     "Safety",
     "Offroad",
     "Stop line",
+    "Velocity",
+    "ADE",
+    "Speed limit",
+    "Priority violation",
 };
 
 static const float DISPLAY_ACCELERATION_VALUES[7] = {
@@ -233,7 +237,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (reward_component_count != DISPLAY_REWARD_COMPONENT_COUNT) {
+    if (reward_component_count != 8 && reward_component_count != DISPLAY_REWARD_COMPONENT_COUNT) {
         fprintf(stderr, "unexpected reward_component_count=%d\n", reward_component_count);
         fclose(file);
         free(obs_buf);
@@ -259,7 +263,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    size_t reward_uncompressed_bytes = total_display_rewards * sizeof(float);
+    size_t reward_uncompressed_bytes = (size_t)exported_steps * reward_component_count * sizeof(float);
     if (reward_uncompressed_bytes > INT_MAX) {
         fprintf(stderr, "reward buffer too large for LZ4\n");
         fclose(file);
@@ -352,15 +356,17 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    int priority_index;
+    int priority_after_safety = fread(&priority_index, sizeof(int), 1, file) == 1 && priority_index == 2;
     fclose(file);
 
     for (int t = 0; t < exported_steps; t++) {
-        for (int reward_idx = 0; reward_idx < DISPLAY_REWARD_COMPONENT_COUNT; reward_idx++) {
+        for (int reward_idx = 0; reward_idx < reward_component_count; reward_idx++) {
             float previous = (t > 0)
-                ? reward_cumulative[(t - 1) * DISPLAY_REWARD_COMPONENT_COUNT + reward_idx]
+                ? reward_cumulative[(t - 1) * reward_component_count + reward_idx]
                 : 0.0f;
-            reward_cumulative[t * DISPLAY_REWARD_COMPONENT_COUNT + reward_idx] =
-                previous + reward_values[t * DISPLAY_REWARD_COMPONENT_COUNT + reward_idx];
+            reward_cumulative[t * reward_component_count + reward_idx] =
+                previous + reward_values[t * reward_component_count + reward_idx];
         }
     }
 
@@ -369,8 +375,8 @@ int main(int argc, char *argv[]) {
     const int road_segment_count = 200;
     int ego_dim = max_obs - other_agent_count * 7 - road_segment_count * 7;
     // The speed-limit preference shifts state fields in the newer layouts.
-    int ego_state_shift = ego_dim == 98 || ego_dim == 101;
-    if (ego_dim != 97 && ego_dim != 98 && ego_dim != 100 && ego_dim != 101) {
+    int ego_state_shift = (ego_dim != 97 && ego_dim != 100) + priority_after_safety;
+    if (ego_dim < 97 || ego_dim > 102) {
         fprintf(stderr, "invalid replay layout: max_obs=%d inferred ego_dim=%d\n", max_obs, ego_dim);
         free(obs_buf);
         free(reward_values);
@@ -595,16 +601,16 @@ int main(int argc, char *argv[]) {
         DrawText("Episode", episode_x, table_y + 4, 18, WHITE);
         DrawLine(table_x + 10, table_y + 26, table_x + 360, table_y + 26, GRAY);
 
-        for (int reward_idx = 0; reward_idx < DISPLAY_REWARD_COMPONENT_COUNT; reward_idx++) {
+        for (int reward_idx = 0; reward_idx < reward_component_count; reward_idx++) {
             int row_y = table_y + 34 + reward_idx * row_height;
-            float step_reward = reward_values[t * DISPLAY_REWARD_COMPONENT_COUNT + reward_idx];
-            float episode_reward = reward_cumulative[t * DISPLAY_REWARD_COMPONENT_COUNT + reward_idx];
+            float step_reward = reward_values[t * reward_component_count + reward_idx];
+            float episode_reward = reward_cumulative[t * reward_component_count + reward_idx];
             DrawText(DISPLAY_REWARD_LABELS[reward_idx], label_x, row_y, 18, WHITE);
             DrawText(TextFormat("%+.4f", step_reward), step_x, row_y, 18, WHITE);
             DrawText(TextFormat("%+.4f", episode_reward), episode_x, row_y, 18, WHITE);
         }
 
-        int coeff_y = table_y + 34 + DISPLAY_REWARD_COMPONENT_COUNT * row_height + 6;
+        int coeff_y = table_y + 34 + reward_component_count * row_height + 6;
         DrawLine(table_x + 10, coeff_y - 8, table_x + 360, coeff_y - 8, GRAY);
         DrawText(TextFormat("Collision reward coeff: %+.4f", collision_reward_coefficient),
                  label_x,

@@ -114,9 +114,11 @@ class Entity(Structure):
         ("safety_reward_coefficient", c_float),
         ("offroad_reward_coefficient", c_float),
         ("stop_line_reward_coefficient", c_float),
+        ("priority_violation_reward_coefficient", c_float),
         ("speed_limit_coefficient", c_float),
         ("lane_center_bias", c_float),
         ("object_detection_distance", c_float),
+        ("observation_errors_enabled", c_int),
         ("hide_other_vehicles_fraction", c_float),
         ("friction_coefficient", c_float),
         ("steering_gain", c_float),
@@ -152,6 +154,7 @@ class StaticRoadEntity(Structure):
         ("traffic_light_idx", c_int),
         ("traffic_light_off_type", c_int),
         ("speed_limit", c_float),  # m/s
+        ("stop_line_id", c_int),
     ]
 
 utm_origin_lat = 58.385345
@@ -197,9 +200,9 @@ PARKED_BORDER_DEVIATION = 0.10  # Maximum bend across a full parking position.
 VEHICLE_PROFILES = [
     (0.30, 65, (1.90, 4.82, 1.46)),  # sedans
     (0.20, 45, (2.50, 5.00, 1.69)),  # Lexus 450h
-    (0.12, 55, (2.00, 5.02, 1.78)),  # SUVs
+    (0.12, 60, (2.00, 5.02, 1.78)),  # SUVs
     (0.05, 55, (2.03, 5.88, 1.97)),  # pickup trucks
-    (0.07, 55, (1.95, 5.40, 1.97)),  # vans
+    (0.07, 60, (1.95, 5.40, 1.97)),  # vans
     (0.07, 45, (2.55, 10.00, 2.30)), # buses
     (0.03, 55, (2.55, 8.00, 3.60)),  # trucks
     (0.10, 20, (0.60, 1.80, 1.10)),  # bicycles
@@ -1126,7 +1129,8 @@ def generate_shared_static_road_entities():
             z.append(p.z)
         if x:
             off_type = stop_line_fallback_type(linestring.attributes) if entity_type == TRAFFIC_LIGHT_STOP_LINE else 0
-            roads.append((entity_type, x, y, z, traffic_light_idx, off_type, speed_limit))
+            stop_line_id = linestring.id if entity_type == TRAFFIC_LIGHT_STOP_LINE else 0
+            roads.append((entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id))
 
     roads = []
     for lanelet in lanelet2_map.laneletLayer:
@@ -1162,7 +1166,7 @@ def generate_shared_static_road_entities():
 
     entities = alloc_static_road_entities(len(roads))
 
-    for i, (entity_type, x, y, z, traffic_light_idx, off_type, speed_limit) in enumerate(roads):
+    for i, (entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id) in enumerate(roads):
         ent = entities[i]
         ent.type = entity_type
         ent.array_size = len(x)
@@ -1172,6 +1176,7 @@ def generate_shared_static_road_entities():
         ent.traffic_light_idx = traffic_light_idx
         ent.traffic_light_off_type = off_type
         ent.speed_limit = speed_limit
+        ent.stop_line_id = stop_line_id
 
     return entities, len(roads)
 
@@ -1367,10 +1372,12 @@ def generate_map():
         ent.safety_reward_coefficient = random.uniform(0, 1.0)
         ent.offroad_reward_coefficient = random.uniform(0, 1.0)
         ent.stop_line_reward_coefficient = random.uniform(0, 1.0)
-        ent.speed_limit_coefficient = random.uniform(0, 1e-3)
+        ent.priority_violation_reward_coefficient = random.uniform(0.2, 1.0)
+        ent.speed_limit_coefficient = random.uniform(0, 2e-3)
         ent.lane_center_bias = random.uniform(-0.3, 0.3)
         ent.goal_radius = random.uniform(0.5, 3)
         ent.object_detection_distance = random.uniform(40, 60)
+        ent.observation_errors_enabled = random.random() < 0.5
         ent.hide_other_vehicles_fraction = random.uniform(0.01, 0.04)
         ent.friction_coefficient = random.uniform(0.7, 1.3)
         ent.acceleration_gain = random.uniform(0.9, 1.1)
@@ -1567,6 +1574,8 @@ def save_map_binary(map_tuple, path):
             expand_static = is_object and ent.mark_as_expert and ent.array_size == 1
             size = PEDESTRIAN_TRAJECTORY_POINTS if expand_static else ent.array_size
             raw_type = ent.type | 256 if is_object else ent.type
+            if is_object and ent.observation_errors_enabled:
+                raw_type |= 0x800  # MAP_OBSERVATION_ERRORS_FLAG
             if ent.type == TRAFFIC_LIGHT_STOP_LINE and getattr(ent, "traffic_light_off_type", 0) == STOP_SIGN:
                 raw_type |= TRAFFIC_LIGHT_YIELD_FLAG
             f.write(struct.pack("ii", raw_type, size))
@@ -1597,8 +1606,9 @@ def save_map_binary(map_tuple, path):
                 f.write(pack_float_array(ent.multi_goal_position_y, ent.multi_goal_count))
                 f.write(pack_float_array(ent.multi_goal_position_z, ent.multi_goal_count))
             else:
-                # Dimensions, goal position and expert flag are unused for roads.
-                f.write(struct.pack("ffffffi", 0, 0, 0, 0, 0, 0, 0))
+                # A signal's OSM way ID occupies the legacy road expert field.
+                stop_line_id = getattr(ent, "stop_line_id", 0) if ent.type == TRAFFIC_LIGHT_STOP_LINE else 0
+                f.write(struct.pack("ffffffi", 0, 0, 0, 0, 0, 0, stop_line_id))
 
 if __name__ == "__main__":
     t1 = time.time()

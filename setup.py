@@ -343,6 +343,10 @@ if not NO_OCEAN:
         Extension(
             path.rstrip(".c").replace("/", "."),
             sources=[path],
+            depends=sorted(
+                glob.glob(os.path.join(os.path.dirname(path), "*.h"))
+                + glob.glob("pufferlib/ocean/*.h")
+            ),
             **extension_kwargs,
         )
         for path in c_extension_paths
@@ -353,6 +357,8 @@ if not NO_OCEAN:
     for c_ext in c_extensions:
         if "drive" in c_ext.name:
             c_ext.sources.append("inih-r62/ini.c")
+            c_ext.depends.append("pufferlib/ocean/drive/drive.h")
+            c_ext.depends.append("inih-r62/ini.h")
             c_ext.extra_compile_args.extend(
                 [
                     '-DINI_START_COMMENT_PREFIXES="#"',
@@ -414,6 +420,8 @@ install_requires = [
     "pettingzoo==1.24.1",
     "lanelet2==1.2.2",
     "matplotlib",
+    "scipy",
+    "shapely>=2.0",
 ]
 
 if not NO_TRAIN:

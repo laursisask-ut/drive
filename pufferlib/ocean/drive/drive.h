@@ -14,6 +14,7 @@
 #include "error.h"
 #include <lz4.h>
 #include "observation.h"
+#include "tartu_traffic_lights.h"
 
 // Entity Types
 #define NONE 0
@@ -30,6 +31,7 @@
 #define EVAL_TRAFFIC_LIGHT_LINE 98
 #define EXIT_ORDER 99
 #define MAX_EXIT_ORDER_AGENTS 32
+#define MAP_OBSERVATION_ERRORS_FLAG 0x800
 #define MAP_ENTITY_TYPE_MASK 0xFF
 #define MAP_TRAFFIC_LIGHT_YIELD_FLAG 0x200
 #define MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG 0x400
@@ -108,7 +110,7 @@
 #define REPLAY_ACTION_COMPONENT_COUNT 2
 #define REPLAY_ACTION_ACCELERATION_IDX 0
 #define REPLAY_ACTION_STEERING_IDX 1
-#define REPLAY_REWARD_COMPONENT_COUNT 8
+#define REPLAY_REWARD_COMPONENT_COUNT 12
 
 #define REWARD_COMPONENT_GOAL 0
 #define REWARD_COMPONENT_LANE_CENTER 1
@@ -121,6 +123,7 @@
 #define REWARD_COMPONENT_VELOCITY 8
 #define REWARD_COMPONENT_ADE 9
 #define REWARD_COMPONENT_SPEED_LIMIT 10
+#define REWARD_COMPONENT_PRIORITY_VIOLATION 11
 
 #define COLLISION_COUNT_BINS 101
 #define COLLISION_COUNT_BUCKETS 5151
@@ -174,6 +177,8 @@ struct Log {
     float safety_reward;
     float offroad_reward;
     float stop_line_reward;
+    float priority_violation_reward;
+    float priority_violation_count;
     float velocity_reward;
     float ade_reward;
     float speed_limit_reward;
@@ -270,9 +275,11 @@ struct Entity {
     float safety_reward_coefficient;
     float offroad_reward_coefficient;
     float stop_line_reward_coefficient;
+    float priority_violation_reward_coefficient;
     float speed_limit_coefficient;
     float lane_center_bias;
     float object_detection_distance; // Actor visibility radius in meters; zero defaults to 50 m.
+    int observation_errors_enabled;
     float hide_other_vehicles_fraction; // Zero disables intermittent actor hiding.
     float friction_coefficient;
     float steering_gain;
@@ -314,7 +321,14 @@ struct StaticRoadEntity {
     int traffic_light_idx;
     int traffic_light_off_type; // STOP_SIGN for yield rules, NONE for priority.
     float speed_limit; // m/s; zero uses DEFAULT_SPEED_LIMIT.
+    int stop_line_id; // Tartu OSM way ID for a signal, or zero when unavailable.
 };
+
+typedef struct {
+    const TrafficLightPlan* plan;
+    int num_phases, phase, transition_step;
+    bool yellow, scripted;
+} TrafficLightController;
 
 typedef struct TrafficLightState TrafficLightState;
 
@@ -323,6 +337,8 @@ struct TrafficLightState {
     int traffic_light_transition_in;
     int* sequence; // Optional map states, indexed by absolute scenario timestep.
     int sequence_length;
+    TrafficLightController* controller;
+    int column; // Stop-line column in the controller's phase table.
 };
 
 typedef struct EvalTrafficLightLine {
@@ -456,6 +472,22 @@ struct GridMapEntity {
     int geometry_idx;
 };
 
+// Geometry in world coordinates, prepared once in the immutable road grid.
+typedef struct {
+    float mid_x, mid_y, dir_x, dir_y;
+    float length, attribute;
+    int type, road_idx;
+} RoadObservationSegment;
+
+typedef struct {
+    int begin, end;
+} RoadObservationSpan;
+
+typedef struct {
+    int cell_key, count, capacity;
+    RoadObservationSpan* spans;
+} RoadObservationNeighborhood;
+
 typedef struct GridMap GridMap;
 struct GridMap {
     float top_left_x;
@@ -471,6 +503,8 @@ struct GridMap {
 
     // Extras/Optimizations
     int vision_range;
+    int* observation_offsets;  // Cell i occupies [offsets[i], offsets[i + 1]).
+    RoadObservationSegment* observation_segments;
 };
 
 // Immutable geometry and spatial indices shared by environments. Each environment
@@ -531,6 +565,7 @@ struct Drive {
     int human_agent_idx;
     Entity* entities;
     ExitOrder* exit_orders;
+    struct PriorityTracker* priority_tracker;
     int num_exit_orders;
     EvalTrafficLightLine* eval_traffic_light_lines;
     int num_eval_traffic_light_lines;
@@ -538,6 +573,8 @@ struct Drive {
     StaticRoadEntity* static_road_entities;
     StaticRoadMap* static_road_map;
     TrafficLightState* traffic_light_states;
+    TrafficLightController* light_controllers;
+    int num_light_controllers;
     Graph* topology_graph;
     int num_controllable_agents;
     int num_objects;
@@ -575,6 +612,7 @@ struct Drive {
     int export_replay_enabled;
     char* replay_dir;
     ReplayExportLog export_log;
+    RoadObservationNeighborhood* observation_neighborhoods;
 };
 
 static int inside_exit_order(const ExitOrder* order, float x, float y) {
@@ -668,11 +706,11 @@ static inline float compute_speed_limit_reward(const Drive* env, const Entity* a
     if (agent->current_lane_idx >= 0 && agent->current_lane_idx < env->num_roads) {
         speed_limit = road_speed_limit(&env->static_road_entities[agent->current_lane_idx]);
     }
+    if (speed > 1.1f * speed_limit) return -agent->speed_limit_coefficient;
+
     float max_speed = agent->max_speed > 0.0f ? fminf(agent->max_speed, MAX_SPEED) : MAX_SPEED;
-    int at_limit = max_speed < speed_limit
-        ? speed >= 0.99f * max_speed
-        : speed >= 0.9f * speed_limit && speed <= 1.1f * speed_limit;
-    return at_limit ? agent->speed_limit_coefficient : 0.0f;
+    float min_reward_speed = max_speed < speed_limit ? 0.99f * max_speed : 0.9f * speed_limit;
+    return speed >= min_reward_speed ? agent->speed_limit_coefficient : 0.0f;
 }
 
 typedef struct {
@@ -798,6 +836,8 @@ void add_log(Drive* env) {
         env->log.safety_reward += env->logs[i].safety_reward;
         env->log.offroad_reward += env->logs[i].offroad_reward;
         env->log.stop_line_reward += env->logs[i].stop_line_reward;
+        env->log.priority_violation_reward += env->logs[i].priority_violation_reward;
+        env->log.priority_violation_count += env->logs[i].priority_violation_count;
         env->log.velocity_reward += env->logs[i].velocity_reward;
         env->log.ade_reward += env->logs[i].ade_reward;
         env->log.speed_limit_reward += env->logs[i].speed_limit_reward;
@@ -835,6 +875,9 @@ static inline void accumulate_reward_component(Log* log, int component, float re
     case REWARD_COMPONENT_STOP_LINE:
         log->stop_line_reward += reward;
         break;
+    case REWARD_COMPONENT_PRIORITY_VIOLATION:
+        log->priority_violation_reward += reward;
+        break;
     case REWARD_COMPONENT_VELOCITY:
         log->velocity_reward += reward;
         break;
@@ -868,6 +911,7 @@ static inline void record_reward_component(Drive* env, int agent_slot, int compo
         env->export_log.reward_components[export_idx] += reward;
     }
 }
+
 
 static inline int clipped_scaled_bin(float value, float scale, int bin_count) {
     if (!isfinite(value)) {
@@ -1048,6 +1092,8 @@ static void free_grid_map(GridMap* grid) {
     for (int i = 0; i < grid->grid_cols * grid->grid_rows; i++) free(grid->cells[i]);
     free(grid->cells);
     free(grid->cell_entities_count);
+    free(grid->observation_offsets);
+    free(grid->observation_segments);
     free(grid);
 }
 
@@ -1113,6 +1159,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
         Entity* e = i < env->num_objects ? &entities[i] : &road_record;
 	    // Read base entity data
         fread(&e->type, sizeof(int), 1, file);
+        e->observation_errors_enabled = (e->type & MAP_OBSERVATION_ERRORS_FLAG) != 0;
         int is_v2 = (e->type & 256) != 0;
         int has_light_sequence = (e->type & MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG) != 0;
         int light_off_type = (e->type & MAP_TRAFFIC_LIGHT_YIELD_FLAG) ? STOP_SIGN : NONE;
@@ -1151,17 +1198,18 @@ Entity* load_map_binary(const char* filename, Drive* env) {
             fread(e->traj_valid, sizeof(int), size, file);
 
             // Reasonable defaults, needed for validation runs
-            e->max_speed = 90/3.6f;
-            e->lane_center_reward_coefficient = 2.5e-3;
+            e->max_speed = 55/3.6f;
+            e->lane_center_reward_coefficient = 5e-3;
             e->comfort_reward_coefficient = 0.01f;
-            e->lane_align_reward_coefficient = 2.5e-2f;
+            e->lane_align_reward_coefficient = 5e-2f;
             e->collision_reward_coefficient = 1.0f;
             e->safety_reward_coefficient = 1.0f;
             e->offroad_reward_coefficient = 1.0f;
             e->stop_line_reward_coefficient = 1.0f;
+            e->priority_violation_reward_coefficient = 1.0f;
             e->speed_limit_coefficient = 1e-3f;
             e->lane_center_bias = 0.0f;
-            e->goal_radius = 3.0f;
+            e->goal_radius = 1.0f;
         }
         // Read remaining scalar fields
         fread(&e->width, sizeof(float), 1, file);
@@ -1214,6 +1262,9 @@ Entity* load_map_binary(const char* filename, Drive* env) {
             road->traffic_light_off_type = light_off_type;
             road->speed_limit = DEFAULT_SPEED_LIMIT;
             if (road->type == TRAFFIC_LIGHT_STOP_LINE) {
+                // Current writers use the road record's final integer for the OSM
+                // way ID. Legacy writers left it zero or used a boolean expert flag.
+                if (e->mark_as_expert > 1) road->stop_line_id = e->mark_as_expert;
                 env->traffic_light_states = realloc(env->traffic_light_states,
                     traffic_light_idx * sizeof(TrafficLightState));
                 TrafficLightState* state = &env->traffic_light_states[road->traffic_light_idx];
@@ -1274,6 +1325,11 @@ static void delay_agent_action(Entity* agent, float action[2]) {
     action[0] = agent->action_queue[delayed][0];
     action[1] = agent->action_queue[delayed][1];
     agent->action_queue_head = (head + 1) % ACTION_QUEUE_CAPACITY;
+}
+
+static inline int drive_observation_size(const Drive* env) {
+    return drive_ego_features(env->dynamics_model) + (MAX_VISIBLE_AGENTS - 1) * 7
+        + MAX_ROAD_SEGMENT_OBSERVATIONS * 7;
 }
 
 static void record_ego_history(Entity* agent, float longitudinal, float lateral) {
@@ -1426,6 +1482,20 @@ void add_entity_to_grid(Drive* env, int grid_index, int entity_idx, int geometry
 
     env->grid_map->cells[grid_index][count].entity_idx = entity_idx;
     env->grid_map->cells[grid_index][count].geometry_idx = geometry_idx;
+    const StaticRoadEntity* road = &env->static_road_entities[entity_idx];
+    RoadObservationSegment* seg = &env->grid_map->observation_segments[
+        env->grid_map->observation_offsets[grid_index] + count];
+    float end_x = road->traj_x[geometry_idx + 1], end_y = road->traj_y[geometry_idx + 1];
+    seg->mid_x = (road->traj_x[geometry_idx] + end_x) * 0.5f;
+    seg->mid_y = (road->traj_y[geometry_idx] + end_y) * 0.5f;
+    float dx = end_x - seg->mid_x, dy = end_y - seg->mid_y;
+    float len = sqrtf(dx * dx + dy * dy);
+    seg->length = len / MAX_ROAD_SEGMENT_LENGTH;
+    seg->dir_x = len > 0 ? dx / len : dx;
+    seg->dir_y = len > 0 ? dy / len : dy;
+    seg->type = road->type;
+    seg->attribute = road->type == ROAD_LANE ? road_speed_limit(road) / MAX_SPEED : 0.0f;
+    seg->road_idx = entity_idx;
     cell_entities_insert_index[grid_index] = count + 1;
 }
 
@@ -1568,6 +1638,20 @@ void init_grid_map(Drive* env){
     }
     // The shared map can cover a whole city; keep this scratch array off the stack.
     int* cell_entities_insert_index = (int*)calloc(grid_cell_count, sizeof(int));
+
+    // Store observation geometry contiguously in the original per-cell insertion order.
+    int* offsets = calloc((size_t)grid_cell_count + 1, sizeof(*offsets));
+    env->grid_map->observation_offsets = offsets;
+    if (!offsets) { perror("road observation offsets"); abort(); }
+    for (int cell = 0; cell < grid_cell_count; cell++) {
+        int count = env->grid_map->cell_entities_count[cell];
+        if (count > INT_MAX - offsets[cell]) { fprintf(stderr, "Too many road segments\n"); abort(); }
+        offsets[cell + 1] = offsets[cell] + count;
+    }
+    if (offsets[grid_cell_count] > 0) {
+        env->grid_map->observation_segments = calloc(offsets[grid_cell_count], sizeof(RoadObservationSegment));
+        if (!env->grid_map->observation_segments) { perror("road observation segments"); abort(); }
+    }
 
     // Initialize grid cells
     for(int grid_index = 0; grid_index < grid_cell_count; grid_index++){
@@ -1808,39 +1892,6 @@ int check_aabb_collision(Entity* car1, Entity* car2) {
     return 1;  // Collision
 }
 
-int collision_check(Drive* env, int agent_idx) {
-    Entity* agent = &env->entities[agent_idx];
-
-    if(agent->x == INVALID_POSITION ) return -1;
-
-    int car_collided_with_index = -1;
-
-    if (agent->respawn_timestep != -1) return car_collided_with_index; // Skip respawning entities
-
-    for(int i = 0; i < env->num_controllable_agents; i++){
-        int index = -1;
-        if(i < env->active_agent_count){
-            index = env->active_agent_indices[i];
-        } else if (i < env->num_controllable_agents){
-            index = env->static_car_indices[i - env->active_agent_count];
-        }
-        if(index == -1) continue;
-        if(index == agent_idx) continue;
-        Entity* entity = &env->entities[index];
-        if (entity->respawn_timestep != -1) continue; // Skip respawning entities
-        float x1 = entity->x;
-        float y1 = entity->y;
-        float dist = ((x1 - agent->x)*(x1 - agent->x) + (y1 - agent->y)*(y1 - agent->y));
-        if(dist > 225.0f) continue;
-        if(check_aabb_collision(agent, entity)) {
-            car_collided_with_index = index;
-            break;
-        }
-    }
-
-    return car_collided_with_index;
-}
-
 typedef struct {
     float x, y;
     float heading_x, heading_y;
@@ -1851,28 +1902,60 @@ static int ttc_prediction_steps(const Drive* env, float horizon) {
     return (int)ceilf(horizon / env->dt);
 }
 
+static float trajectory_lane_distance(const Entity* vehicle, const StaticRoadEntity* lane,
+        int segment, float heading_penalty, float* fraction) {
+    float dx = lane->traj_x[segment + 1] - lane->traj_x[segment];
+    float dy = lane->traj_y[segment + 1] - lane->traj_y[segment];
+    float length_squared = dx * dx + dy * dy;
+    if (length_squared < 1e-8f) return INFINITY;
+    float rx = vehicle->x - lane->traj_x[segment];
+    float ry = vehicle->y - lane->traj_y[segment];
+    *fraction = clip((rx * dx + ry * dy) / length_squared, 0.0f, 1.0f);
+    float distance = hypotf(rx - *fraction * dx, ry - *fraction * dy);
+    float heading_dot = (vehicle->heading_x * dx + vehicle->heading_y * dy) / sqrtf(length_squared);
+    return heading_dot < 0.8660254f ? distance + heading_penalty : distance; // 30 degrees.
+}
+
 // Match the lane-distance and heading preference used by compute_agent_metrics.
 // Query current geometry so background/expert cars need no reward-metric update.
 static void ttc_lane_candidate(const Entity* vehicle, const StaticRoadEntity* lane,
         int segment, int lane_idx, float* best_distance, int* best_lane,
-        int* best_segment, float* best_fraction) {
+        int* best_segment, float* best_fraction, const Graph* branch_graph) {
     if (lane->type != ROAD_LANE) return;
-    float dx = lane->traj_x[segment + 1] - lane->traj_x[segment];
-    float dy = lane->traj_y[segment + 1] - lane->traj_y[segment];
-    float length_squared = dx * dx + dy * dy;
-    if (length_squared < 1e-8f) return;
-    float rx = vehicle->x - lane->traj_x[segment];
-    float ry = vehicle->y - lane->traj_y[segment];
-    float fraction = clip((rx * dx + ry * dy) / length_squared, 0.0f, 1.0f);
-    float distance = hypotf(rx - fraction * dx, ry - fraction * dy);
-    float heading_dot = (vehicle->heading_x * dx + vehicle->heading_y * dy) / sqrtf(length_squared);
-    if (heading_dot < 0.8660254f) distance += 3.0f; // 30 degrees.
-    if (distance < *best_distance) {
+    float fraction = 0;
+    float distance = trajectory_lane_distance(vehicle, lane, segment, 3.0f, &fraction);
+    // At the exact fork, starting on its incoming lane preserves every turn.
+    if (distance < *best_distance || (branch_graph && distance == *best_distance &&
+        fraction == 1 && segment + 2 == lane->array_size &&
+        branch_graph->array[lane_idx] && branch_graph->array[lane_idx]->next)) {
         *best_distance = distance;
         *best_lane = lane_idx;
         *best_segment = segment;
         *best_fraction = fraction;
     }
+}
+
+static int trajectory_start_lane(Drive* env, const Entity* vehicle, int* segment, float* fraction, const Graph* branch_graph) {
+    int lane_idx = -1;
+    float best_distance = INFINITY;
+    if (env->grid_map) {
+        GridMapEntity neighbors[MAX_ENTITIES_PER_CELL * 25];
+        int count = checkNeighbors(env, vehicle->x, vehicle->y, neighbors,
+                                  MAX_ENTITIES_PER_CELL * 25, collision_offsets, 25);
+        for (int i = 0; i < count; i++) {
+            int index = neighbors[i].entity_idx;
+            if (index < 0 || index >= env->num_roads) continue;
+            ttc_lane_candidate(vehicle, &env->static_road_entities[index], neighbors[i].geometry_idx,
+                               index, &best_distance, &lane_idx, segment, fraction, branch_graph);
+        }
+    } else {
+        for (int i = 0; i < env->num_roads; i++) {
+            const StaticRoadEntity* lane = &env->static_road_entities[i];
+            for (int j = 0; lane->type == ROAD_LANE && j + 1 < lane->array_size; j++)
+                ttc_lane_candidate(vehicle, lane, j, i, &best_distance, &lane_idx, segment, fraction, branch_graph);
+        }
+    }
+    return best_distance <= 4.0f ? lane_idx : -1;
 }
 
 // Includes the current pose at index 0 and one pose per simulator tick, ending
@@ -1891,27 +1974,10 @@ static void predict_vehicle_trajectory(Drive* env, const Entity* vehicle,
         vehicle->x == INVALID_POSITION || vehicle->y == INVALID_POSITION ||
         !isfinite(speed) || !isfinite(vehicle->x) || !isfinite(vehicle->y)) return;
 
-    int lane_idx = -1, segment = -1;
-    float fraction = 0.0f, best_distance = INFINITY;
-    if (env->grid_map) {
-        GridMapEntity neighbors[MAX_ENTITIES_PER_CELL * 25];
-        int count = checkNeighbors(env, vehicle->x, vehicle->y, neighbors,
-                                  MAX_ENTITIES_PER_CELL * 25, collision_offsets, 25);
-        for (int i = 0; i < count; i++) {
-            int index = neighbors[i].entity_idx;
-            if (index < 0 || index >= env->num_roads) continue;
-            ttc_lane_candidate(vehicle, &env->static_road_entities[index], neighbors[i].geometry_idx,
-                               index, &best_distance, &lane_idx, &segment, &fraction);
-        }
-    } else {
-        for (int i = 0; i < env->num_roads; i++) {
-            const StaticRoadEntity* lane = &env->static_road_entities[i];
-            for (int j = 0; lane->type == ROAD_LANE && j + 1 < lane->array_size; j++)
-                ttc_lane_candidate(vehicle, lane, j, i, &best_distance, &lane_idx, &segment, &fraction);
-        }
-    }
-    if (lane_idx < 0 || best_distance > 4.0f ||
-        vehicle->vx * vehicle->heading_x + vehicle->vy * vehicle->heading_y <= 0.0f)
+    int segment = -1;
+    float fraction = 0.0f;
+    int lane_idx = trajectory_start_lane(env, vehicle, &segment, &fraction, NULL);
+    if (lane_idx < 0 || vehicle->vx * vehicle->heading_x + vehicle->vy * vehicle->heading_y <= 0.0f)
         return;
     const StaticRoadEntity* lane = &env->static_road_entities[lane_idx];
     float dx = lane->traj_x[segment + 1] - lane->traj_x[segment];
@@ -1976,6 +2042,8 @@ static void predict_vehicle_trajectory(Drive* env, const Entity* vehicle,
             heading_y * heading_cos + heading_x * heading_sin};
     }
 }
+
+#include "priority_reward.h"
 
 // Separating-axis test at each predicted pose, including its changing heading.
 // Return the first sampled body contact, or infinity if the horizon is clear.
@@ -2124,6 +2192,7 @@ void reset_agent_metrics(Drive* env, int agent_idx){
     agent->metrics_array[AVG_DISPLACEMENT_ERROR_IDX] = 0.0f;
     agent->metrics_array[LANE_LATERAL_OFFSET_IDX] = -100.0f;
     agent->collision_state = 0;
+    agent->collided_with_agent_idx = -1;
 }
 
 float point_to_segment_distance_2d(float px, float py, float x1, float y1, float x2, float y2) {
@@ -2211,7 +2280,7 @@ float normalize_heading(float heading){
     return heading;
 }
 
-void compute_agent_metrics(Drive* env, int agent_idx) {
+static void compute_road_metrics(Drive* env, int agent_idx) {
     Entity* agent = &env->entities[agent_idx];
 
     reset_agent_metrics(env, agent_idx);
@@ -2350,16 +2419,7 @@ void compute_agent_metrics(Drive* env, int agent_idx) {
         agent->metrics_array[LANE_LATERAL_OFFSET_IDX] = compute_lane_lateral_offset(agent, &env->static_road_entities[closest_lane_entity_idx], closest_lane_geometry_idx);
     }
 
-    // Check for vehicle collisions
-    int car_collided_with_index = collision_check(env, agent_idx);
-    if (car_collided_with_index != -1) {
-        collided = VEHICLE_COLLISION;
-        agent->collided_with_agent_idx = car_collided_with_index;
-    }
-
     agent->collision_state = collided;
-
-    return;
 }
 
 int valid_active_agent(Drive* env, int agent_idx){
@@ -2605,17 +2665,96 @@ void init_goal_positions(Drive* env){
     }
 }
 
+// Older Tartu binaries have local light ordinals only. Recover the OSM ID
+// from the stop-bar inventory, including reversed or partially cropped bars.
+static int64_t legacy_traffic_light_id(const StaticRoadEntity* road) {
+    if (!road->array_size) return 0;
+    int end = road->array_size - 1;
+    int64_t partial = 0;
+    for (size_t i = 0; i < PRIORITY_BARS; i++) {
+        const PriorityBar* bar = &priority_bars[i];
+        bool first_a = fabsf(road->traj_x[0] - bar->ax) < .05f && fabsf(road->traj_y[0] - bar->ay) < .05f;
+        bool first_b = fabsf(road->traj_x[0] - bar->bx) < .05f && fabsf(road->traj_y[0] - bar->by) < .05f;
+        bool last_a = fabsf(road->traj_x[end] - bar->ax) < .05f && fabsf(road->traj_y[end] - bar->ay) < .05f;
+        bool last_b = fabsf(road->traj_x[end] - bar->bx) < .05f && fabsf(road->traj_y[end] - bar->by) < .05f;
+        if ((first_a && last_b) || (first_b && last_a)) return bar->osm_id;
+        if (first_a || first_b || last_a || last_b) partial = partial ? -1 : bar->osm_id;
+    }
+    return partial > 0 ? partial : 0;
+}
+
+static void bind_traffic_light_controllers(Drive* env) {
+    enum { PLAN_COUNT = sizeof(tartu_traffic_light_plans) / sizeof(tartu_traffic_light_plans[0]) };
+    TrafficLightController* by_plan[PLAN_COUNT] = {0};
+    env->light_controllers = calloc(env->num_traffic_lights < PLAN_COUNT ? env->num_traffic_lights : PLAN_COUNT,
+                                    sizeof(*env->light_controllers));
+    if (!env->light_controllers) abort();
+    for (int i = 0; i < env->num_roads; i++) {
+        const StaticRoadEntity* road = &env->static_road_entities[i];
+        if (road->type != TRAFFIC_LIGHT_STOP_LINE) continue;
+        TrafficLightState* state = &env->traffic_light_states[road->traffic_light_idx];
+        if (state->controller) continue; // Multiple segments may share a light index.
+        int64_t id = road->stop_line_id ? road->stop_line_id : legacy_traffic_light_id(road);
+        if (!id) continue;
+        for (int p = 0; p < PLAN_COUNT; p++) {
+            const TrafficLightPlan* plan = &tartu_traffic_light_plans[p];
+            int col = 0;
+            while (plan->stop_line_ids[col] && plan->stop_line_ids[col] != id) col++;
+            if (!plan->stop_line_ids[col]) continue;
+            if (!by_plan[p]) {
+                by_plan[p] = &env->light_controllers[env->num_light_controllers++];
+                by_plan[p]->plan = plan;
+                while (plan->phases[by_plan[p]->num_phases]) by_plan[p]->num_phases++;
+            }
+            state->controller = by_plan[p];
+            state->column = col;
+            if (state->sequence) state->controller->scripted = true;
+            break;
+        }
+    }
+}
+
+static int traffic_light_phase_ticks(float dt, bool yellow) {
+    assert(dt > 0 && isfinite(dt));
+    int first = (int)fmaxf(1, ceilf((yellow ? 2.0f : 6.0f) / dt));
+    int last = (int)floorf((yellow ? 3.0f : 10.0f) / dt);
+    return rand_int_inclusive(first, last < first ? first : last);
+}
+
+static int controller_light_color(const TrafficLightState* light) {
+    const TrafficLightController* controller = light->controller;
+    // Recorded schedules own their junction. Hold any unscripted approaches
+    // there at red so a generated green cannot conflict with the recording.
+    if (controller->scripted) return TRAFFIC_LIGHT_RED;
+    const char* const* phases = controller->plan->phases;
+    if (phases[controller->phase][light->column] == 'R') return TRAFFIC_LIGHT_RED;
+    int next = (controller->phase + 1) % controller->num_phases;
+    return controller->yellow && phases[next][light->column] == 'R' ? TRAFFIC_LIGHT_YELLOW : TRAFFIC_LIGHT_GREEN;
+}
+
 void init_traffic_lights(Drive* env) {
     if (!env->traffic_light_states && env->num_traffic_lights > 0) {
         env->traffic_light_states = (TrafficLightState*)calloc(env->num_traffic_lights, sizeof(TrafficLightState));
     }
+    if (!env->light_controllers && env->num_traffic_lights) bind_traffic_light_controllers(env);
     env->traffic_lights_enabled = rand_int_inclusive(0, 4) > 0;
     if (env->has_traffic_light_sequences) env->traffic_lights_enabled = 1;
+    for (int i = 0; i < env->num_light_controllers; i++) {
+        TrafficLightController* controller = &env->light_controllers[i];
+        if (controller->scripted || !env->traffic_lights_enabled) continue;
+        controller->phase = rand_int_inclusive(0, controller->num_phases - 1);
+        controller->yellow = false;
+        controller->transition_step = env->timestep + traffic_light_phase_ticks(env->dt, false);
+    }
     for (int i = 0; i < env->num_traffic_lights; i++) {
         TrafficLightState* state = &env->traffic_light_states[i];
         if (state->sequence) {
             state->traffic_light_color = state->sequence[(int)fmin(env->timestep, state->sequence_length - 1)];
             state->traffic_light_transition_in = 0;
+            continue;
+        }
+        if (state->controller) {
+            state->traffic_light_color = env->traffic_lights_enabled ? controller_light_color(state) : TRAFFIC_LIGHT_OFF;
             continue;
         }
         state->traffic_light_color = env->traffic_lights_enabled
@@ -2625,13 +2764,27 @@ void init_traffic_lights(Drive* env) {
 }
 
 void update_traffic_lights(Drive* env) {
+    if (!env->traffic_lights_enabled) return;
+    bool phase_changed = false;
+    for (int i = 0; i < env->num_light_controllers; i++) {
+        TrafficLightController* controller = &env->light_controllers[i];
+        if (controller->scripted || env->timestep < controller->transition_step) continue;
+        if (controller->yellow) controller->phase = (controller->phase + 1) % controller->num_phases;
+        controller->yellow = !controller->yellow;
+        controller->transition_step = env->timestep + traffic_light_phase_ticks(env->dt, controller->yellow);
+        phase_changed = true;
+    }
     int random_update = env->timestep != env->init_steps + 1 && env->timestep % TRAFFIC_LIGHT_UPDATE_INTERVAL == 0;
-    if (!env->traffic_lights_enabled || (!env->has_traffic_light_sequences && !random_update)) return;
+    if (!phase_changed && !env->has_traffic_light_sequences && !random_update) return;
 
     for (int i = 0; i < env->num_traffic_lights; i++) {
         TrafficLightState* state = &env->traffic_light_states[i];
         if (state->sequence) {
             state->traffic_light_color = state->sequence[(int)fmin(env->timestep, state->sequence_length - 1)];
+            continue;
+        }
+        if (state->controller) {
+            if (phase_changed) state->traffic_light_color = controller_light_color(state);
             continue;
         }
         if (!random_update) continue;
@@ -2671,8 +2824,11 @@ void init(Drive* env){
     init_traffic_lights(env);
     env->logs_capacity = 0;
     set_active_agents(env);
+    env->observation_neighborhoods = calloc(env->active_agent_count, sizeof(RoadObservationNeighborhood));
     env->logs_capacity = env->active_agent_count;
     set_start_position(env);
+    init_priority_tracker(env);
+    update_priority_tracker(env, 1);
     init_goal_positions(env);
     env->logs = (Log*)calloc(env->active_agent_count, sizeof(Log));
     env->collision_counts = (int*)calloc(COLLISION_COUNT_BUCKETS, sizeof(int));
@@ -2687,8 +2843,7 @@ void init(Drive* env){
 }
 
 static void saveAgentObservationsReplayToFile(Drive* env) {
-    int ego_dim = drive_ego_features(env->dynamics_model);
-    int max_obs = ego_dim + 7*(MAX_VISIBLE_AGENTS - 1) + 7*MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int max_obs = drive_observation_size(env);
 
     float (*obs)[env->export_log.capacity][max_obs] = (float(*)[env->export_log.capacity][max_obs]) env->export_log.observations;
     float (*reward_components)[env->export_log.capacity][REPLAY_REWARD_COMPONENT_COUNT] =
@@ -2771,7 +2926,7 @@ static void saveAgentObservationsReplayToFile(Drive* env) {
         // File format:
         //   max_obs (int), exported_steps (int), compressed_size (int), obs LZ4 data,
         //   reward_component_count (int), reward_compressed_size (int), reward LZ4 data,
-        //   action_component_count (int), action index data
+        //   action_component_count (int), action index data, priority observation index (int)
         if (fwrite(&max_obs, sizeof(int), 1, file) != 1 ||
             fwrite(&exported_steps, sizeof(int), 1, file) != 1 ||
             fwrite(&compressed_size, sizeof(int), 1, file) != 1 ||
@@ -2782,7 +2937,8 @@ static void saveAgentObservationsReplayToFile(Drive* env) {
             fwrite(&(int){REPLAY_ACTION_COMPONENT_COUNT}, sizeof(int), 1, file) != 1 ||
             fwrite(&action_indices[i][0][0], sizeof(int),
                 (size_t)exported_steps * REPLAY_ACTION_COMPONENT_COUNT, file) !=
-                (size_t)exported_steps * REPLAY_ACTION_COMPONENT_COUNT) {
+                (size_t)exported_steps * REPLAY_ACTION_COMPONENT_COUNT ||
+            fwrite(&(int){2}, sizeof(int), 1, file) != 1) {
             fprintf(stderr, "failed to write compressed replay file\n");
             fclose(file);
             free(compressed);
@@ -2863,11 +3019,10 @@ static void saveReplayToFile(Drive* env) {
         fwrite(road->traj_x, sizeof(float), road->array_size, file);
         fwrite(road->traj_y, sizeof(float), road->array_size, file);
         fwrite(road->traj_z, sizeof(float), road->array_size, file);
-        // Legacy road records carry unused dimensions, goal and expert fields.
+        // Road dimensions and goal are unused. Signals carry their source ID.
         float unused[6] = {0};
-        int mark_as_expert = 0;
         fwrite(unused, sizeof(float), 6, file);
-        fwrite(&mark_as_expert, sizeof(int), 1, file);
+        fwrite(&road->stop_line_id, sizeof(int), 1, file);
         if (light_states) {
             // Reuse the map sequence field for actual colors at each recorded frame.
             fwrite(&exported_steps, sizeof(int), 1, file);
@@ -2890,6 +3045,11 @@ static void saveReplayToFile(Drive* env) {
 }
 
 void c_close(Drive* env){
+    if (env->observation_neighborhoods) {
+        for (int i = 0; i < env->active_agent_count; i++) free(env->observation_neighborhoods[i].spans);
+        free(env->observation_neighborhoods);
+    }
+    free_priority_tracker(env);
     for (int i = 0; i < env->num_exit_orders; i++) {
         free(env->exit_orders[i].traj_x);
         free(env->exit_orders[i].traj_y);
@@ -2924,6 +3084,7 @@ void c_close(Drive* env){
         for (int i = 0; i < env->num_traffic_lights; i++) free(env->traffic_light_states[i].sequence);
         free(env->traffic_light_states);
     }
+    free(env->light_controllers);
     free(env->static_car_indices);
     free(env->expert_static_car_indices);
     // free(env->map_name);
@@ -2946,8 +3107,7 @@ void c_close(Drive* env){
 
 void allocate(Drive* env){
     init(env);
-    int ego_dim = drive_ego_features(env->dynamics_model);
-    int max_obs = ego_dim + 7*(MAX_VISIBLE_AGENTS - 1) + 7*MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int max_obs = drive_observation_size(env);
     env->observations = (float*)calloc(env->active_agent_count*max_obs, sizeof(float));
     env->actions = (float*)calloc(env->active_agent_count*2, sizeof(float));
     env->rewards = (float*)calloc(env->active_agent_count, sizeof(float));
@@ -3324,171 +3484,6 @@ static int nearby_observation_actors(const Drive* env, const ActorObservationGri
     return count;
 }
 
-// Cache observable candidates before intermittent hiding in compute_observations.
-// Rebuild the grid after changing actor positions, lists, respawns or radii.
-static const ActorObservationPartners* visible_observation_actors(
-        const Drive* env, ActorObservationGrid* grid, int agent_slot) {
-    ActorObservationPartners* partners = &grid->partners[agent_slot];
-    if (partners->count >= 0) return partners;
-    partners->count = 0;
-    int agent_idx = env->active_agent_indices[agent_slot];
-    const Entity* ego = &env->entities[agent_idx];
-    float radius = actor_detection_distance(ego);
-    float max_distance = radius * radius;
-    int nearby_actors[MAX_AGENTS];
-    int nearby_count = nearby_observation_actors(env, grid, ego, nearby_actors);
-    for (int j = 0; j < nearby_count && partners->count < MAX_VISIBLE_AGENTS - 1; j++) {
-        int index = nearby_actors[j];
-        const Entity* other = &env->entities[index];
-        if (other->type > 3) break;
-        if (index == agent_idx || other->respawn_timestep != -1) continue;
-        float dx = other->x - ego->x, dy = other->y - ego->y;
-        if (dx * dx + dy * dy > max_distance) continue;
-        partners->indices[partners->count++] = index;
-    }
-    return partners;
-}
-
-// Run after compute_observations so newly hidden and revealed actors take effect
-// in the same timestep's rewards.
-static void apply_safety_penalties(Drive* env, ActorObservationGrid* actor_grid) {
-    // Predict each participating actor at most once for this state snapshot.
-    TTCPose* trajectories = NULL;
-    unsigned char* predicted = NULL;
-    int point_count = ttc_prediction_steps(env, SAFETY_TIME_SECONDS) + 1;
-    for (int agent_slot = 0; agent_slot < env->active_agent_count; agent_slot++) {
-        int agent_idx = env->active_agent_indices[agent_slot];
-        Entity* ego = &env->entities[agent_idx];
-        if (ego->type > 3) break;
-        float speed_squared = ego->vx * ego->vx + ego->vy * ego->vy;
-        if (ego->type != VEHICLE || ego->x == INVALID_POSITION || ego->respawn_timestep != -1 ||
-            ego->collision_state == VEHICLE_COLLISION || speed_squared <= SAFETY_MIN_SPEED * SAFETY_MIN_SPEED) continue;
-
-        const ActorObservationPartners* partners = visible_observation_actors(env, actor_grid, agent_slot);
-        if (!partners->count) continue;
-        if (!trajectories) {
-            trajectories = malloc((size_t)env->num_objects * point_count * sizeof(TTCPose));
-            predicted = calloc(env->num_objects, sizeof(unsigned char));
-            if (!trajectories || !predicted) RAISE_MEMORY_ERROR();
-        }
-        TTCPose* ego_path = trajectories + (size_t)agent_idx * point_count;
-        if (!predicted[agent_idx]) {
-            predict_vehicle_trajectory(env, ego, SAFETY_TIME_SECONDS, ego_path);
-            predicted[agent_idx] = 1;
-        }
-        float speed = sqrtf(speed_squared);
-        int ttc_violation = 0, lateral_violation = 0;
-        for (int j = 0; j < partners->count; j++) {
-            int other_idx = partners->indices[j];
-            int hidden = 0;
-            for (int k = 0; k < MAX_HIDDEN_VEHICLES; k++) {
-                const HiddenVehicle* slot = &ego->hidden_vehicles[k];
-                if (slot->entity_idx == other_idx && slot->until_timestep > env->timestep) {
-                    hidden = 1;
-                    break;
-                }
-            }
-            if (hidden) continue;
-            Entity* other = &env->entities[other_idx];
-            if (other->type < VEHICLE || other->x == INVALID_POSITION) continue;
-            float dx = fabsf(other->x - ego->x), dy = fabsf(other->y - ego->y);
-            // Conservative world-axis bounds avoid unnecessary detailed geometry.
-            float extent = 0.5f * (ego->length + ego->width + other->length + other->width);
-            if (dx < extent + SAFETY_CLEARANCE && dy < extent + SAFETY_CLEARANCE &&
-                vehicle_clearance_squared(ego, other) < SAFETY_CLEARANCE * SAFETY_CLEARANCE) {
-                lateral_violation = 1;
-            }
-            // Either car can turn: relative world-axis velocity is not a safe
-            // rejection bound. Their total travel distance is conservative.
-            float travel = SAFETY_TIME_SECONDS * (speed + hypotf(other->vx, other->vy));
-            if (!ttc_violation && other->type == VEHICLE &&
-                dx <= extent + travel && dy <= extent + travel &&
-                !vehicle_approaches_from_behind(ego, other)) {
-                TTCPose* other_path = trajectories + (size_t)other_idx * point_count;
-                if (!predicted[other_idx]) {
-                    predict_vehicle_trajectory(env, other, SAFETY_TIME_SECONDS, other_path);
-                    predicted[other_idx] = 1;
-                }
-                float ttc = vehicle_time_to_collision(env, ego, ego_path, other, other_path,
-                                                      SAFETY_TIME_SECONDS);
-                if (ttc <= SAFETY_TIME_SECONDS) ttc_violation = 1;
-            }
-        }
-        float reward = -(ttc_violation + lateral_violation) * SAFETY_COLLISION_FRACTION *
-            ego->safety_reward_coefficient * (1.0f + 0.1f * sqrtf(speed_squared));
-        env->rewards[agent_slot] += reward;
-        record_reward_component(env, agent_slot, REWARD_COMPONENT_SAFETY, reward);
-    }
-    free(trajectories);
-    free(predicted);
-}
-
-// Pure observation conversion: repeated calls never advance history.
-static void write_ego_observation(const Entity* e, int dynamics_model, float* obs) {
-    const float c = e->heading_x, s = e->heading_y;
-    // Safety penalties, comfort, then lane-following preferences.
-    obs[0] = e->collision_reward_coefficient;
-    obs[1] = e->safety_reward_coefficient;
-    obs[2] = e->offroad_reward_coefficient;
-    obs[3] = e->stop_line_reward_coefficient;
-    obs[4] = e->comfort_reward_coefficient;
-    obs[5] = e->lane_center_reward_coefficient;
-    obs[6] = e->lane_align_reward_coefficient;
-    obs[7] = e->speed_limit_coefficient;
-    obs[8] = e->lane_center_bias;
-    // Current speed, steering angle, vehicle maximum speed, and dimensions.
-    obs[9] = hypotf(e->vx, e->vy) / MAX_SPEED;
-    obs[10] = e->steering_angle / 0.667f;
-    obs[11] = e->max_speed == 0.0f ? 1.0f : fminf(e->max_speed / MAX_SPEED, 1.0f);
-    obs[12] = e->width / MAX_VEH_WIDTH;
-    obs[13] = e->length / MAX_VEH_LEN;
-    // Goal geometry and remaining-goal flags.
-    obs[14] = e->goal_radius / 3.0f;
-    float dx = e->goal_position_x - e->x, dy = e->goal_position_y - e->y;
-    obs[15] = (dx * c + dy * s) * 0.005f;
-    obs[16] = (-dx * s + dy * c) * 0.005f;
-    int next = e->multi_goal_idx + 1;
-    if (next < e->multi_goal_count) {
-        dx = e->multi_goal_position_x[next] - e->x;
-        dy = e->multi_goal_position_y[next] - e->y;
-    }
-    obs[17] = (dx * c + dy * s) * 0.005f;
-    obs[18] = (-dx * s + dy * c) * 0.005f;
-    int remaining = e->reached_final_goal ? 0 : e->multi_goal_count > 0
-        ? e->multi_goal_count - e->multi_goal_idx : 1;
-    obs[19] = remaining >= 2;
-    obs[20] = remaining >= 1;
-    // Current lane-relative pose.
-    obs[21] = e->lane_heading_angle_diff;
-    obs[22] = e->metrics_array[LANE_LATERAL_OFFSET_IDX] > -100.0f
-        ? e->metrics_array[LANE_LATERAL_OFFSET_IDX] / 4.0f : 0.0f;
-    // Ten past poses (XY and heading cos/sin), speeds and selected commands.
-    for (int k = 0; k < 10; k++) {
-        int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - 1 - k) % EGO_HISTORY_CAPACITY;
-        const float* h = e->ego_history[index];
-        dx = h[0] - e->x;
-        dy = h[1] - e->y;
-        obs[23 + 2*k] = (dx * c + dy * s) * 0.02f;
-        obs[23 + 2*k + 1] = (-dx * s + dy * c) * 0.02f;
-        obs[43 + 2*k] = h[2] * c + h[3] * s;
-        obs[43 + 2*k + 1] = h[3] * c - h[2] * s;
-        obs[63 + k] = h[4] / MAX_SPEED;
-        obs[78 + 2*k] = h[5];
-        obs[78 + 2*k + 1] = h[6];
-    }
-    // Speeds 20, 30, 40, 50 and 60 steps ago, adjacent to recent speeds.
-    for (int k = 0; k < 5; k++) {
-        int lag = 20 + 10*k;
-        int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - lag) % EGO_HISTORY_CAPACITY;
-        obs[73 + k] = e->ego_history[index][4] / MAX_SPEED;
-    }
-    if (dynamics_model == JERK) {
-        obs[98] = e->steering_angle / M_PI;
-        obs[98 + 1] = e->a_long < 0 ? e->a_long / (-JERK_LONG[0]) : e->a_long / JERK_LONG[3];
-        obs[98 + 2] = e->a_lat / JERK_LAT[2];
-    }
-}
-
 static int observation_actor_requires_visibility(Entity* ego, Entity* other) {
     float speed_squared = other->vx * other->vx + other->vy * other->vy;
     if (speed_squared < HIDDEN_VEHICLE_MIN_SPEED * HIDDEN_VEHICLE_MIN_SPEED) return 1;
@@ -3530,36 +3525,309 @@ static int update_hidden_vehicles(Drive* env, Entity* ego) {
     return sample_hiding;
 }
 
-static int hide_observation_actor(Drive* env, Entity* ego, int other_idx, int sample_hiding) {
+static void sample_hidden_actor(Drive* env, Entity* ego, int other_idx) {
     int free_slot = -1;
     for (int i = 0; i < MAX_HIDDEN_VEHICLES; i++) {
         const HiddenVehicle* hidden = &ego->hidden_vehicles[i];
         if (hidden->until_timestep == 0) {
             if (free_slot == -1) free_slot = i;
         } else if (hidden->entity_idx == other_idx) {
-            return 1;
+            return;
         }
     }
-    if (!sample_hiding || free_slot == -1) return 0;
+    if (free_slot == -1) return;
     // Each sampled miss persists for 30 steps, so scale its probability.
     double probability = ego->hide_other_vehicles_fraction / HIDDEN_VEHICLE_STEPS;
-    if (rand() / ((double)RAND_MAX + 1.0) >= probability) return 0;
+    if (rand() / ((double)RAND_MAX + 1.0) >= probability) return;
     Entity* other = &env->entities[other_idx];
-    if (observation_actor_requires_visibility(ego, other)) return 0;
+    if (observation_actor_requires_visibility(ego, other)) return;
     ego->hidden_vehicles[free_slot].entity_idx = other_idx;
     ego->hidden_vehicles[free_slot].until_timestep = env->timestep + HIDDEN_VEHICLE_STEPS;
-    return 1;
+}
+
+// Cache the first 63 candidates and sample hiding once for this frame.
+// Observation writing and both reward checks consult the same hidden slots.
+static const ActorObservationPartners* visible_observation_actors(
+        Drive* env, ActorObservationGrid* grid, int agent_slot) {
+    ActorObservationPartners* partners = &grid->partners[agent_slot];
+    if (partners->count >= 0) return partners;
+    partners->count = 0;
+    int agent_idx = env->active_agent_indices[agent_slot];
+    Entity* ego = &env->entities[agent_idx];
+    float radius = actor_detection_distance(ego);
+    float max_distance = radius * radius;
+    int nearby_actors[MAX_AGENTS];
+    int nearby_count = nearby_observation_actors(env, grid, ego, nearby_actors);
+    for (int j = 0; j < nearby_count && partners->count < MAX_VISIBLE_AGENTS - 1; j++) {
+        int index = nearby_actors[j];
+        const Entity* other = &env->entities[index];
+        if (other->type > 3) break;
+        if (index == agent_idx || other->respawn_timestep != -1) continue;
+        float dx = other->x - ego->x, dy = other->y - ego->y;
+        if (dx * dx + dy * dy > max_distance) continue;
+        partners->indices[partners->count++] = index;
+    }
+    if (update_hidden_vehicles(env, ego)) {
+        for (int j = 0; j < partners->count; j++)
+            sample_hidden_actor(env, ego, partners->indices[j]);
+    }
+    return partners;
+}
+
+static int observation_actor_is_hidden(const Entity* ego, int other_idx, int timestep) {
+    for (int i = 0; i < MAX_HIDDEN_VEHICLES; i++) {
+        const HiddenVehicle* hidden = &ego->hidden_vehicles[i];
+        if (hidden->entity_idx == other_idx && hidden->until_timestep > timestep) return 1;
+    }
+    return 0;
+}
+
+void collision_check(Drive* env, int agent_idx, const ActorObservationPartners* partners) {
+    Entity* ego = &env->entities[agent_idx];
+    ego->collided_with_agent_idx = -1;
+    if (ego->x == INVALID_POSITION || ego->respawn_timestep != -1) return;
+    for (int j = 0; j < partners->count; j++) {
+        int index = partners->indices[j];
+        Entity* other = &env->entities[index];
+        float dx = other->x - ego->x, dy = other->y - ego->y;
+        if (dx*dx + dy*dy > 225.0f || observation_actor_is_hidden(ego, index, env->timestep)) continue;
+        if (check_aabb_collision(ego, other)) {
+            ego->collided_with_agent_idx = index;
+            ego->collision_state = VEHICLE_COLLISION;
+            return;
+        }
+    }
+}
+
+// Standalone metric queries use the same rules as reset and step.
+void compute_agent_metrics(Drive* env, int agent_idx) {
+    compute_road_metrics(env, agent_idx);
+    if (env->num_controllable_agents <= 1) return;
+    for (int slot = 0; slot < env->active_agent_count; slot++) {
+        if (env->active_agent_indices[slot] != agent_idx) continue;
+        ActorObservationGrid grid = {0};
+        build_actor_observation_grid(env, &grid);
+        collision_check(env, agent_idx, visible_observation_actors(env, &grid, slot));
+        free_actor_observation_grid(&grid);
+        return;
+    }
+}
+
+static void apply_safety_penalties(Drive* env, ActorObservationGrid* actor_grid) {
+    // Predict each participating actor at most once for this state snapshot.
+    TTCPose* trajectories = NULL;
+    unsigned char* predicted = NULL;
+    int point_count = ttc_prediction_steps(env, SAFETY_TIME_SECONDS) + 1;
+    for (int agent_slot = 0; agent_slot < env->active_agent_count; agent_slot++) {
+        int agent_idx = env->active_agent_indices[agent_slot];
+        Entity* ego = &env->entities[agent_idx];
+        if (ego->type > 3) break;
+        float speed_squared = ego->vx * ego->vx + ego->vy * ego->vy;
+        if (ego->type != VEHICLE || ego->x == INVALID_POSITION || ego->respawn_timestep != -1 ||
+            ego->collision_state == VEHICLE_COLLISION || speed_squared <= SAFETY_MIN_SPEED * SAFETY_MIN_SPEED) continue;
+
+        const ActorObservationPartners* partners = visible_observation_actors(env, actor_grid, agent_slot);
+        if (!partners->count) continue;
+        if (!trajectories) {
+            trajectories = malloc((size_t)env->num_objects * point_count * sizeof(TTCPose));
+            predicted = calloc(env->num_objects, sizeof(unsigned char));
+            if (!trajectories || !predicted) RAISE_MEMORY_ERROR();
+        }
+        TTCPose* ego_path = trajectories + (size_t)agent_idx * point_count;
+        if (!predicted[agent_idx]) {
+            predict_vehicle_trajectory(env, ego, SAFETY_TIME_SECONDS, ego_path);
+            predicted[agent_idx] = 1;
+        }
+        float speed = sqrtf(speed_squared);
+        int ttc_violation = 0, lateral_violation = 0;
+        for (int j = 0; j < partners->count; j++) {
+            int other_idx = partners->indices[j];
+            if (observation_actor_is_hidden(ego, other_idx, env->timestep)) continue;
+            Entity* other = &env->entities[other_idx];
+            if (other->type < VEHICLE || other->x == INVALID_POSITION) continue;
+            float dx = fabsf(other->x - ego->x), dy = fabsf(other->y - ego->y);
+            // Conservative world-axis bounds avoid unnecessary detailed geometry.
+            float extent = 0.5f * (ego->length + ego->width + other->length + other->width);
+            if (dx < extent + SAFETY_CLEARANCE && dy < extent + SAFETY_CLEARANCE &&
+                vehicle_clearance_squared(ego, other) < SAFETY_CLEARANCE * SAFETY_CLEARANCE) {
+                lateral_violation = 1;
+            }
+            // Either car can turn: relative world-axis velocity is not a safe
+            // rejection bound. Their total travel distance is conservative.
+            float travel = SAFETY_TIME_SECONDS * (speed + hypotf(other->vx, other->vy));
+            if (!ttc_violation && other->type == VEHICLE &&
+                dx <= extent + travel && dy <= extent + travel &&
+                !vehicle_approaches_from_behind(ego, other)) {
+                TTCPose* other_path = trajectories + (size_t)other_idx * point_count;
+                if (!predicted[other_idx]) {
+                    predict_vehicle_trajectory(env, other, SAFETY_TIME_SECONDS, other_path);
+                    predicted[other_idx] = 1;
+                }
+                float ttc = vehicle_time_to_collision(env, ego, ego_path, other, other_path,
+                                                      SAFETY_TIME_SECONDS);
+                if (ttc <= SAFETY_TIME_SECONDS) ttc_violation = 1;
+            }
+        }
+        float reward = -(ttc_violation + lateral_violation) * SAFETY_COLLISION_FRACTION *
+            ego->safety_reward_coefficient * (1.0f + 0.1f * sqrtf(speed_squared));
+        env->rewards[agent_slot] += reward;
+        record_reward_component(env, agent_slot, REWARD_COMPONENT_SAFETY, reward);
+    }
+    free(trajectories);
+    free(predicted);
+}
+
+// Pure observation conversion: repeated calls never advance history.
+static void write_ego_observation(const Entity* e, int dynamics_model, float* obs) {
+    const float c = e->heading_x, s = e->heading_y;
+    // Safety penalties, comfort, then lane-following preferences.
+    obs[0] = e->collision_reward_coefficient;
+    obs[1] = e->safety_reward_coefficient;
+    obs[2] = e->priority_violation_reward_coefficient;
+    obs[3] = e->offroad_reward_coefficient;
+    obs[4] = e->stop_line_reward_coefficient;
+    obs[5] = e->comfort_reward_coefficient;
+    obs[6] = e->lane_center_reward_coefficient;
+    obs[7] = e->lane_align_reward_coefficient;
+    obs[8] = e->speed_limit_coefficient;
+    obs[9] = e->lane_center_bias;
+    // Current speed, steering angle, vehicle maximum speed, and dimensions.
+    obs[10] = hypotf(e->vx, e->vy) / MAX_SPEED;
+    obs[11] = e->steering_angle / 0.667f;
+    obs[12] = e->max_speed == 0.0f ? 1.0f : fminf(e->max_speed / MAX_SPEED, 1.0f);
+    obs[13] = e->width / MAX_VEH_WIDTH;
+    obs[14] = e->length / MAX_VEH_LEN;
+    // Goal geometry and remaining-goal flags.
+    obs[15] = e->goal_radius / 3.0f;
+    float dx = e->goal_position_x - e->x, dy = e->goal_position_y - e->y;
+    obs[16] = (dx * c + dy * s) * 0.005f;
+    obs[17] = (-dx * s + dy * c) * 0.005f;
+    int next = e->multi_goal_idx + 1;
+    if (next < e->multi_goal_count) {
+        dx = e->multi_goal_position_x[next] - e->x;
+        dy = e->multi_goal_position_y[next] - e->y;
+    }
+    obs[18] = (dx * c + dy * s) * 0.005f;
+    obs[19] = (-dx * s + dy * c) * 0.005f;
+    int remaining = e->reached_final_goal ? 0 : e->multi_goal_count > 0
+        ? e->multi_goal_count - e->multi_goal_idx : 1;
+    obs[20] = remaining >= 2;
+    obs[21] = remaining >= 1;
+    // Current lane-relative pose.
+    obs[22] = e->lane_heading_angle_diff;
+    obs[23] = e->metrics_array[LANE_LATERAL_OFFSET_IDX] > -100.0f
+        ? e->metrics_array[LANE_LATERAL_OFFSET_IDX] / 4.0f : 0.0f;
+    // Ten past poses (XY and heading cos/sin), speeds and selected commands.
+    for (int k = 0; k < 10; k++) {
+        int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - 1 - k) % EGO_HISTORY_CAPACITY;
+        const float* h = e->ego_history[index];
+        dx = h[0] - e->x;
+        dy = h[1] - e->y;
+        obs[24 + 2*k] = (dx * c + dy * s) * 0.02f;
+        obs[24 + 2*k + 1] = (-dx * s + dy * c) * 0.02f;
+        obs[44 + 2*k] = h[2] * c + h[3] * s;
+        obs[44 + 2*k + 1] = h[3] * c - h[2] * s;
+        obs[64 + k] = h[4] / MAX_SPEED;
+        obs[79 + 2*k] = h[5];
+        obs[79 + 2*k + 1] = h[6];
+    }
+    // Speeds 20, 30, 40, 50 and 60 steps ago, adjacent to recent speeds.
+    for (int k = 0; k < 5; k++) {
+        int lag = 20 + 10*k;
+        int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - lag) % EGO_HISTORY_CAPACITY;
+        obs[74 + k] = e->ego_history[index][4] / MAX_SPEED;
+    }
+    if (dynamics_model == JERK) {
+        obs[99] = e->steering_angle / M_PI;
+        obs[99 + 1] = e->a_long < 0 ? e->a_long / (-JERK_LONG[0]) : e->a_long / JERK_LONG[3];
+        obs[99 + 2] = e->a_lat / JERK_LAT[2];
+    }
+}
+
+// A neighborhood depends only on the grid cell. Keep its nonempty spans in spiral
+// order; traffic lights are filtered later using this environment's current state.
+static void fill_road_observation_neighborhood(const Drive* env, int cell, RoadObservationNeighborhood* view) {
+    const GridMap* grid = env->grid_map;
+    int cx = cell % grid->grid_cols, cy = cell / grid->grid_cols;
+    view->count = 0;
+    for (int j = 0; j < grid->vision_range * grid->vision_range; j++) {
+        int x = cx + env->neighbor_offsets[2*j], y = cy + env->neighbor_offsets[2*j + 1];
+        if ((unsigned)x >= (unsigned)grid->grid_cols || (unsigned)y >= (unsigned)grid->grid_rows) continue;
+        int neighbor = y * grid->grid_cols + x;
+        int begin = grid->observation_offsets[neighbor], end = grid->observation_offsets[neighbor + 1];
+        if (begin == end) continue;
+        if (view->count == view->capacity) {
+            int capacity = view->capacity ? 2 * view->capacity : 16;
+            RoadObservationSpan* spans = realloc(view->spans, (size_t)capacity * sizeof(*spans));
+            if (!spans) { perror("road observation neighborhood"); abort(); }
+            view->spans = spans;
+            view->capacity = capacity;
+        }
+        view->spans[view->count++] = (RoadObservationSpan){begin, end};
+    }
+    view->cell_key = cell + 1;
+}
+
+static int write_road_observations(Drive* env, const Entity* ego, RoadObservationNeighborhood* view, float* obs) {
+    int cell = getGridIndex(env, ego->x, ego->y);
+    if (cell < 0) return 0;
+    if (view->cell_key != cell + 1) fill_road_observation_neighborhood(env, cell, view);
+    float c = ego->heading_x, s = ego->heading_y;
+    int count = 0;
+    for (int j = 0; j < view->count; j++) {
+        RoadObservationSpan span = view->spans[j];
+        for (int k = span.begin; k < span.end; k++) {
+            const RoadObservationSegment* seg = &env->grid_map->observation_segments[k];
+            int type = seg->type;
+            float attribute = seg->attribute;
+            if (type == TRAFFIC_LIGHT_STOP_LINE) {
+                const StaticRoadEntity* road = &env->static_road_entities[seg->road_idx];
+                int color = road_traffic_light_color(env, road);
+                if (color == TRAFFIC_LIGHT_OFF) {
+                    type = road->traffic_light_off_type;
+                    if (type == NONE) continue;
+                } else {
+                    attribute = traffic_light_observation_value(color);
+                }
+            }
+            float dx = seg->mid_x - ego->x, dy = seg->mid_y - ego->y;
+            obs[0] = (dx*c + dy*s) * 0.02f;
+            obs[1] = (-dx*s + dy*c) * 0.02f;
+            obs[2] = seg->length;
+            obs[3] = attribute;
+            obs[4] = seg->dir_x*c + seg->dir_y*s;
+            obs[5] = -seg->dir_x*s + seg->dir_y*c;
+            obs[6] = type - 4.0f;
+            obs += 7;
+            if (++count == MAX_ROAD_SEGMENT_OBSERVATIONS) return count;
+        }
+    }
+    return count;
+}
+
+static inline float partner_measurement_error(float radius) {
+    return radius * (2.0f * ((float)rand() / RAND_MAX) - 1.0f);
+}
+
+static inline void perturb_partner_motion(float* x, float* y, float* speed) {
+    *x += partner_measurement_error(0.03f);
+    *y += partner_measurement_error(0.03f);
+    float speed_error_limit = fminf(0.1f * *speed, 3.0f / 3.6f);
+    *speed += partner_measurement_error(speed_error_limit);
 }
 
 void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
     int ego_dim = drive_ego_features(env->dynamics_model);
-    int max_obs = ego_dim + 7*(MAX_VISIBLE_AGENTS - 1) + 7*MAX_ROAD_SEGMENT_OBSERVATIONS;
-    memset(env->observations, 0, max_obs*env->active_agent_count*sizeof(float));
+    int max_obs = drive_observation_size(env);
+    RoadObservationNeighborhood scratch = {0};
     float (*observations)[max_obs] = (float(*)[max_obs])env->observations;
     for(int i = 0; i < env->active_agent_count; i++) {
         float* obs = &observations[i][0];
         Entity* ego_entity = &env->entities[env->active_agent_indices[i]];
-        if(ego_entity->type > 3) break;
+        if (ego_entity->type > 3) {
+            memset(obs, 0, (size_t)(env->active_agent_count - i) * max_obs * sizeof(float));
+            break;
+        }
 
         float cos_heading = ego_entity->heading_x;
         float sin_heading = ego_entity->heading_y;
@@ -3568,11 +3836,9 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
         // Relative Pos of other cars
         int obs_idx = ego_dim;
         int cars_seen = 0;
-        int sample_hiding = update_hidden_vehicles(env, ego_entity);
         const ActorObservationPartners* partners = visible_observation_actors(env, actor_grid, i);
         for(int j = 0; j < partners->count; j++) {
-            if (ego_entity->hide_other_vehicles_fraction > 0.0f &&
-                hide_observation_actor(env, ego_entity, partners->indices[j], sample_hiding)) continue;
+            if (observation_actor_is_hidden(ego_entity, partners->indices[j], env->timestep)) continue;
             Entity* other_entity = &env->entities[partners->indices[j]];
             // Store original relative positions
             float dx = other_entity->x - ego_entity->x;
@@ -3580,23 +3846,28 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
             // Rotate to ego vehicle's frame
             float rel_x = dx*cos_heading + dy*sin_heading;
             float rel_y = -dx*sin_heading + dy*cos_heading;
-            // Store observations with correct indexing
-            obs[obs_idx] = rel_x * 0.02f;
-            obs[obs_idx + 1] = rel_y * 0.02f;
-            obs[obs_idx + 2] = other_entity->width / MAX_VEH_WIDTH;
-            obs[obs_idx + 3] = other_entity->length / MAX_VEH_LEN;
             // relative heading
             float rel_heading_x = other_entity->heading_x * ego_entity->heading_x +
                      other_entity->heading_y * ego_entity->heading_y;  // cos(a-b) = cos(a)cos(b) + sin(a)sin(b)
             float rel_heading_y = other_entity->heading_y * ego_entity->heading_x -
                                 other_entity->heading_x * ego_entity->heading_y;  // sin(a-b) = sin(a)cos(b) - cos(a)sin(b)
 
+            float other_speed = sqrtf(other_entity->vx*other_entity->vx + other_entity->vy*other_entity->vy);
+            if (ego_entity->observation_errors_enabled) {
+                perturb_partner_motion(&rel_x, &rel_y, &other_speed);
+                float angle = partner_measurement_error(3.0f * (float)M_PI / 180.0f);
+                float c = cosf(angle), s = sinf(angle);
+                float x = rel_heading_x * c - rel_heading_y * s;
+                rel_heading_y = rel_heading_x * s + rel_heading_y * c;
+                rel_heading_x = x;
+            }
+            // Store observations with correct indexing
+            obs[obs_idx] = rel_x * 0.02f;
+            obs[obs_idx + 1] = rel_y * 0.02f;
+            obs[obs_idx + 2] = other_entity->width / MAX_VEH_WIDTH;
+            obs[obs_idx + 3] = other_entity->length / MAX_VEH_LEN;
             obs[obs_idx + 4] = rel_heading_x;
             obs[obs_idx + 5] = rel_heading_y;
-            // obs[obs_idx + 4] = cosf(rel_heading) / MAX_ORIENTATION_RAD;
-            // obs[obs_idx + 5] = sinf(rel_heading) / MAX_ORIENTATION_RAD;
-            // // relative speed
-            float other_speed = sqrtf(other_entity->vx*other_entity->vx + other_entity->vy*other_entity->vy);
             obs[obs_idx + 6] = other_speed / MAX_SPEED;
             cars_seen++;
             obs_idx += 7;  // Move to next observation slot
@@ -3604,92 +3875,10 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
         int remaining_partner_obs = (MAX_VISIBLE_AGENTS - 1 - cars_seen) * 7;
         memset(&obs[obs_idx], 0, remaining_partner_obs * sizeof(float));
         obs_idx += remaining_partner_obs;
-        // map observations
-        int grid_idx = getGridIndex(env, ego_entity->x, ego_entity->y);
-
-        int cell_x = 0;
-        int cell_y = 0;
-        if (grid_idx >= 0) {
-            cell_x = grid_idx % env->grid_map->grid_cols;
-            cell_y = grid_idx / env->grid_map->grid_cols;
-        }
-        int road_obs_count = 0;
-        int neighbor_count = grid_idx >= 0
-            ? env->grid_map->vision_range*env->grid_map->vision_range
-            : 0;
-        for (int j = 0; j < neighbor_count && road_obs_count < MAX_ROAD_SEGMENT_OBSERVATIONS; j++) {
-            int x = cell_x + env->neighbor_offsets[j*2];
-            int y = cell_y + env->neighbor_offsets[j*2+1];
-            if (x < 0 || x >= env->grid_map->grid_cols || y < 0 || y >= env->grid_map->grid_rows) continue;
-            int neighbor_idx = env->grid_map->grid_cols*y + x; 
-            int entity_count = env->grid_map->cell_entities_count[neighbor_idx];
-            if (entity_count == 0 || env->grid_map->cells[neighbor_idx] == NULL) continue;
-
-            GridMapEntity* neighbor_entities = env->grid_map->cells[neighbor_idx];
-            for (int k = 0; k < entity_count && road_obs_count < MAX_ROAD_SEGMENT_OBSERVATIONS; k++) {
-                int entity_idx = neighbor_entities[k].entity_idx;
-                int geometry_idx = neighbor_entities[k].geometry_idx;
-
-                // Validate entity_idx before accessing
-                if(entity_idx < 0 || entity_idx >= env->num_roads) {
-                    printf("ERROR: Invalid entity_idx %d (max: %d)\n", entity_idx, env->num_roads-1);
-                    continue;
-                }
-
-                const StaticRoadEntity* entity = &env->static_road_entities[entity_idx];
-                int road_type = effective_road_type(env, entity);
-                if (road_type == NONE) continue;
-
-                // Validate geometry_idx before accessing
-                if(geometry_idx < 0 || geometry_idx >= entity->array_size - 1) {
-                    printf("ERROR: Invalid geometry_idx %d for entity %d (max: %d)\n",
-                        geometry_idx, entity_idx, entity->array_size-1);
-                    continue;
-                }
-                float start_x = entity->traj_x[geometry_idx];
-                float start_y = entity->traj_y[geometry_idx];
-                float end_x = entity->traj_x[geometry_idx+1];
-                float end_y = entity->traj_y[geometry_idx+1];
-                float mid_x = (start_x + end_x) / 2.0f;
-                float mid_y = (start_y + end_y) / 2.0f;
-                float rel_x = mid_x - ego_entity->x;
-                float rel_y = mid_y - ego_entity->y;
-                float x_obs = rel_x*cos_heading + rel_y*sin_heading;
-                float y_obs = -rel_x*sin_heading + rel_y*cos_heading;
-                float length = relative_distance_2d(mid_x, mid_y, end_x, end_y);
-                float line_attribute = 0.0f;
-                if (road_type == TRAFFIC_LIGHT_STOP_LINE) {
-                    line_attribute = traffic_light_observation_value(road_traffic_light_color(env, entity));
-                } else if (road_type == ROAD_LANE) {
-                    line_attribute = road_speed_limit(entity) / MAX_SPEED;
-                }
-                // Calculate angle from ego to midpoint (vector from ego to midpoint)
-                float dx = end_x - mid_x;
-                float dy = end_y - mid_y;
-                float dx_norm = dx;
-                float dy_norm = dy;
-                float hypot = sqrtf(dx*dx + dy*dy);
-                if(hypot > 0) {
-                    dx_norm /= hypot;
-                    dy_norm /= hypot;
-                }
-                // Compute sin and cos of relative angle directly without atan2f
-                float cos_angle = dx_norm*cos_heading + dy_norm*sin_heading;
-                float sin_angle = -dx_norm*sin_heading + dy_norm*cos_heading;
-                obs[obs_idx] = x_obs * 0.02f;
-                obs[obs_idx + 1] = y_obs * 0.02f;
-                obs[obs_idx + 2] = length / MAX_ROAD_SEGMENT_LENGTH;
-                obs[obs_idx + 3] = line_attribute;
-                obs[obs_idx + 4] = cos_angle;
-                obs[obs_idx + 5] = sin_angle;
-                obs[obs_idx + 6] = road_type - 4.0f;
-                obs_idx += 7;
-                road_obs_count++;
-            }
-        }
-        int remaining_obs = (MAX_ROAD_SEGMENT_OBSERVATIONS - road_obs_count) * 7;
-        // Set the entire block to 0 at once
-        memset(&obs[obs_idx], 0, remaining_obs * sizeof(float));
+        RoadObservationNeighborhood* view = env->observation_neighborhoods
+            ? &env->observation_neighborhoods[i] : &scratch;
+        int written = write_road_observations(env, ego_entity, view, &obs[obs_idx]);
+        memset(&obs[obs_idx + 7*written], 0, (MAX_ROAD_SEGMENT_OBSERVATIONS - written) * 7 * sizeof(float));
 
         if (env->export_replay_enabled && env->export_log.observations &&
             i < env->export_log.num_agents && env->timestep < env->export_log.capacity) {
@@ -3697,6 +3886,7 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
             memcpy(&export_obs[i][env->timestep][0], obs, max_obs * sizeof(float));
         }
     }
+    free(scratch.spans);
 }
 
 static int find_forward_projection_on_lane(const StaticRoadEntity* lane, Entity* agent, int* out_segment_idx, float* out_fraction) {
@@ -3864,8 +4054,7 @@ void c_reset(Drive* env){
             calloc((size_t)env->num_traffic_lights * env->export_log.capacity, sizeof(int));
 
         size_t agent_steps = (size_t)env->export_log.num_agents * env->export_log.capacity;
-        int ego_dim = drive_ego_features(env->dynamics_model);
-        int max_obs = ego_dim + 7*(MAX_VISIBLE_AGENTS - 1) + 7*MAX_ROAD_SEGMENT_OBSERVATIONS;
+        int max_obs = drive_observation_size(env);
         env->export_log.observations = calloc(agent_steps * max_obs, sizeof(float));
         env->export_log.reward_components =
             calloc(agent_steps * REPLAY_REWARD_COMPONENT_COUNT, sizeof(float));
@@ -3895,6 +4084,7 @@ void c_reset(Drive* env){
     set_start_position(env);
     init_traffic_lights(env);
     record_replay_trajectories(env);
+    update_priority_tracker(env, 1);
     for(int x = 0;x<env->active_agent_count; x++){
         env->logs[x] = (Log){0};
         int agent_idx = env->active_agent_indices[x];
@@ -3929,11 +4119,13 @@ void c_reset(Drive* env){
             env->entities[agent_idx].goal_timestep = goal_timestep;
         }
 
-        compute_agent_metrics(env, agent_idx);
+        compute_road_metrics(env, agent_idx);
     }
 
     ActorObservationGrid actor_grid = {0};
     build_actor_observation_grid(env, &actor_grid);
+    for (int i = 0; i < env->active_agent_count; i++)
+        collision_check(env, env->active_agent_indices[i], visible_observation_actors(env, &actor_grid, i));
     compute_observations(env, &actor_grid);
     free_actor_observation_grid(&actor_grid);
 }
@@ -4022,13 +4214,22 @@ void c_step(Drive* env){
     }
     if (env->num_eval_traffic_light_lines > 0 && env->timestep < env->scenario_length)
         update_eval_traffic_light_lines(env);
+    // Road-edge corrections can move an actor. Finish every correction before
+    // building the positions shared by collisions, observations and safety.
+    unsigned char previous_collisions[MAX_AGENTS];
+    for (int i = 0; i < env->active_agent_count; i++) {
+        int agent_idx = env->active_agent_indices[i];
+        previous_collisions[i] = env->entities[agent_idx].collision_state;
+        compute_road_metrics(env, agent_idx);
+    }
+    ActorObservationGrid actor_grid = {0};
+    build_actor_observation_grid(env, &actor_grid);
     for(int i = 0; i < env->active_agent_count; i++){
         int agent_idx = env->active_agent_indices[i];
         Entity* e = &env->entities[agent_idx];
-        int prev_collision_state = env->entities[agent_idx].collision_state;
-        //if(env->entities[agent_idx].respawn_timestep != -1) continue;
-        compute_agent_metrics(env, agent_idx);
-        int collision_state = env->entities[agent_idx].collision_state;
+        int prev_collision_state = previous_collisions[i];
+        collision_check(env, agent_idx, visible_observation_actors(env, &actor_grid, i));
+        int collision_state = e->collision_state;
 
         if(collision_state > 0){
             if (collision_state == VEHICLE_COLLISION && prev_collision_state != VEHICLE_COLLISION) {
@@ -4194,10 +4395,9 @@ void c_step(Drive* env){
     }
 
     if (env->num_exit_orders > 0 && env->timestep < env->scenario_length) update_exit_orders(env);
+    update_priority_tracker(env, 0);
     record_replay_trajectories(env);
 
-    ActorObservationGrid actor_grid = {0};
-    build_actor_observation_grid(env, &actor_grid);
     compute_observations(env, &actor_grid);
     apply_safety_penalties(env, &actor_grid);
     free_actor_observation_grid(&actor_grid);
@@ -4230,6 +4430,7 @@ struct Client {
     Camera3D camera;
     Model cars[6];
     int car_assignments[MAX_AGENTS];  // To keep car model assignments consistent per vehicle
+    bool* owed_priority;  // Optional top-down overlay, indexed by actor ID.
     Vector3 default_camera_position;
     Vector3 default_camera_target;
 };
@@ -4365,7 +4566,7 @@ void draw_agent_obs(Drive* env, int agent_index, int mode, int obs_only, int las
     }
 
     int ego_dim = drive_ego_features(env->dynamics_model);
-    int max_obs = ego_dim + 7*(MAX_VISIBLE_AGENTS - 1) + 7*MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int max_obs = drive_observation_size(env);
     float (*observations)[max_obs] = (float(*)[max_obs])env->observations;
     float* agent_obs = &observations[agent_index][0];
     // self
@@ -4375,8 +4576,8 @@ void draw_agent_obs(Drive* env, int agent_index, int mode, int obs_only, int las
     float px = env->entities[active_idx].x;
     float py = env->entities[active_idx].y;
     // draw goal
-    float goal_x = agent_obs[15] * 200;
-    float goal_y = agent_obs[16] * 200;
+    float goal_x = agent_obs[16] * 200;
+    float goal_y = agent_obs[17] * 200;
     if(mode == 0 ){
         DrawSphere((Vector3){goal_x, goal_y, 1}, 0.5f, LIGHTGREEN);
         DrawCircle3D((Vector3){goal_x, goal_y, 0.1f}, env->goal_radius, (Vector3){0, 0, 1}, 90.0f, Fade(LIGHTGREEN, 0.3f));
@@ -4790,6 +4991,8 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
 
             // Save current transform
             if(mode==1){
+                bool owed_priority = client->owed_priority && client->owed_priority[i];
+                if (is_expert && owed_priority) position.z += .1f; // Keep the pedestrian above crossing markings.
                 float cos_heading = env->entities[i].heading_x;
                 float sin_heading = env->entities[i].heading_y;
 
@@ -4837,6 +5040,13 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
                 if (is_expert) car_color = GOLD;      // expert replay
                 if (is_active_agent) car_color = BLUE; // policy-controlled
                 if (is_active_agent && env->entities[i].collision_state > 0) car_color = RED;
+                if (owed_priority) {
+                    car_color = (Color){139, 0, 0, 255};
+                    if (is_expert) {
+                        DrawTriangle3D(corners[0], corners[2], corners[1], car_color);
+                        DrawTriangle3D(corners[0], corners[3], corners[2], car_color);
+                    }
+                }
                 rlSetLineWidth(3.0f);
                 for (int j = 0; j < 4; j++) {
                     DrawLine3D(corners[j], corners[(j+1)%4], car_color);

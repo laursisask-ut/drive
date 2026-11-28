@@ -1,0 +1,250 @@
+"""Collect feed-forward Wayformer trajectories with worker-owned CUDA uploads."""
+
+import math
+import os
+import random
+import traceback
+import time
+from pathlib import Path
+from multiprocessing.connection import wait
+
+import numpy as np
+import torch
+import torch.multiprocessing as mp
+
+import pufferlib.pytorch
+from pufferlib.ocean.drive.drive import Drive
+from pufferlib.ocean.drive.mapgen import agents_per_generated_map
+
+
+def _worker(pipe, core, env_kwargs, seed, arrays, shapes):
+    env = None
+    try:
+        os.sched_setaffinity(0, {core})
+        torch.set_num_threads(1)
+        random.seed(seed)
+        np.random.seed(seed)
+        slot = pipe.recv()
+        pinned = torch.empty(slot.shape, dtype=torch.float32, pin_memory=True)
+        staging = torch.empty_like(slot, dtype=torch.float32)
+        stream = torch.cuda.Stream(device=slot.device)
+        buf = {key: np.frombuffer(arrays[key], dtype=dtype).reshape(shape)
+               for key, (shape, dtype) in shapes.items()}
+        buf.update(observations=pinned.numpy(), masks=np.ones(slot.shape[0], dtype=bool))
+        env = Drive(**env_kwargs, buf=buf, seed=seed)
+        _, info = env.reset(seed=seed)
+        generation = 0
+        while True:
+            with torch.cuda.stream(stream):
+                staging.copy_(pinned, non_blocking=True)
+                slot.copy_(staging)
+            stream.synchronize()
+            pipe.send((generation, info))
+            if pipe.recv() == "close":
+                break
+            _, _, _, _, info = env.step(buf["actions"])
+            generation += 1
+    except Exception:
+        pipe.send((-1, traceback.format_exc()))
+        raise
+    finally:
+        if env is not None:
+            env.close()
+        pipe.close()
+
+
+class CudaDriveRollout:
+    def __init__(self, args):
+        vec, cfg, env = args["vec"], args["train"], args["env"]
+        self.workers = vec["num_workers"]
+        self.n = env["num_agents"]
+        self.num_agents = self.workers * self.n
+        self.agents_per_batch = size = vec["forward_batch_size"]
+        if (args["policy_name"] != "Wayformer" or cfg["use_rnn"] or cfg["cpu_offload"]
+                or cfg["device"] != "cuda" or cfg["precision"] != "bfloat16"
+                or env["action_type"] != "discrete" or not env.get("dynamic_map_generation", True)):
+            raise ValueError("CUDA Drive collection requires feed-forward BF16 Wayformer with discrete generated maps")
+        if (self.workers != vec["num_envs"] or not 0 < size <= self.num_agents
+                or size % agents_per_generated_map or self.n % agents_per_generated_map
+                or cfg["batch_size"] != self.num_agents * cfg["bptt_horizon"]):
+            raise ValueError("CUDA Drive requires one Drive per worker, whole maps, and one full horizon per agent")
+        self.driver_env = Drive(**env)
+        self.single_observation_space = self.driver_env.single_observation_space
+        self.single_action_space = self.driver_env.single_action_space
+        self.env_kwargs = dict(env)
+        self.unit = math.gcd(size, self.n)
+        self.units_per_worker = self.n // self.unit
+        self.batch_units = size // self.unit
+        self.all_units = self.num_agents // self.unit
+        self.connections = []
+        self.processes = []
+        self.ready = {}
+        self.generation = [0] * self.workers
+        self.offset = [0] * self.workers
+
+    def async_reset(self, seed):
+        ctx = mp.get_context("forkserver")
+        mp.set_forkserver_preload(["pufferlib.ocean.drive.cuda_rollout"])
+        physical = {}
+        for cpu in sorted(os.sched_getaffinity(0)):
+            topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+            key = tuple((topology / name).read_text().strip() for name in ("physical_package_id", "core_id"))
+            physical.setdefault(key, cpu)
+        cores = list(physical.values())
+        if len(cores) < self.workers:
+            raise ValueError(f"Need {self.workers} CPUs; affinity contains {len(cores)}")
+        os.sched_setaffinity(0, cores)
+        d, = self.single_observation_space.shape
+        self.slots = torch.empty((self.all_units, self.unit, d), device="cuda", dtype=torch.bfloat16)
+        self.inputs = torch.empty_like(self.slots[:self.batch_units])
+        shapes = {"rewards": ((self.n,), np.float32), "terminals": ((self.n,), np.bool_),
+                  "truncations": ((self.n,), np.bool_), "actions": ((self.n, *self.single_action_space.shape), np.int32)}
+        self.host = {key: [] for key in shapes}
+        try:
+            for w in range(self.workers):
+                shared = {}
+                for key, (shape, dtype) in shapes.items():
+                    shared[key] = ctx.RawArray("b", math.prod(shape) * np.dtype(dtype).itemsize)
+                    self.host[key].append(np.frombuffer(shared[key], dtype=dtype).reshape(shape))
+                parent, child = ctx.Pipe()
+                proc = ctx.Process(target=_worker, args=(child, cores[w], self.env_kwargs, seed + w, shared, shapes))
+                proc.start()
+                child.close()
+                self.connections.append(parent)
+                self.processes.append(proc)
+            self.worker_for = {c: w for w, c in enumerate(self.connections)}
+            for w, c in enumerate(self.connections):
+                c.send(self.slots.view(self.workers, self.n, d)[w])
+            print(f"Drive CUDA rollout: {self.workers} workers x {self.n // agents_per_generated_map} maps x "
+                  f"{agents_per_generated_map} agents, forward batch {self.agents_per_batch}, worker H2D", flush=True)
+        except BaseException:
+            self.close()
+            raise
+
+    def _receive(self, block):
+        pending = [c for w, c in enumerate(self.connections) if w not in self.ready]
+        if not pending:
+            if block:
+                raise RuntimeError("No pending workers can supply this forward batch")
+            return
+        for c in wait(pending, timeout=None if block else 0):
+            w = self.worker_for[c]
+            generation, info = c.recv()
+            if generation == -1:
+                raise RuntimeError(f"Drive worker {w} failed:\n{info}")
+            if generation != self.generation[w]:
+                raise RuntimeError(f"Unexpected generation {generation} from Drive worker {w}")
+            self.ready[w] = info
+
+    def _take(self, generation, units):
+        while True:
+            workers = [w for w in self.ready if self.generation[w] == generation]
+            if sum(self.units_per_worker - self.offset[w] for w in workers) >= units:
+                break
+            self._receive(True)
+        # Finish a split worker first so it can start its next env.step.
+        workers.sort(key=lambda w: self.offset[w] == 0)
+        spans = []
+        for w in workers:
+            first = self.offset[w]
+            length = min(units, self.units_per_worker - first)
+            spans.append((w, first, length))
+            units -= length
+            if not units:
+                break
+        return spans
+
+    @torch.no_grad()
+    def collect(self, learner):
+        profile, epoch = learner.profile, learner.epoch
+        profile("eval", epoch)
+        profile("env", epoch, nest=True)
+        start = self.generation[0]
+        horizon = learner.config["bptt_horizon"]
+        total = self.all_units * horizon
+        position = 0
+        while position < total:
+            profile("env", epoch)
+            self._receive(False)
+            step, within_step = divmod(position, self.all_units)
+            count = min(self.batch_units, total - position)
+            first = min(count, self.all_units - within_step)
+            spans = self._take(start + step, first)
+            if first < count:
+                # With large batches the next generation may need these same workers' actions first.
+                if self.all_units < 2 * self.batch_units:
+                    count = first
+                else:
+                    spans.extend(self._take(start + step + 1, count - first))
+
+            profile("eval_copy", epoch)
+            units = [w * self.units_per_worker + u for w, a, n in spans for u in range(a, a + n)]
+            ticks = [self.generation[w] - start for w, _, n in spans for _ in range(n)]
+            idx = torch.tensor(units, device=self.slots.device)
+            tick = torch.tensor(ticks, device=self.slots.device)
+            inputs = self.inputs[:count]
+            torch.index_select(self.slots, 0, idx, out=inputs)
+            obs = inputs.flatten(0, 1)
+            aux = {}
+            for key in ("rewards", "terminals", "truncations"):
+                batch = np.concatenate([self.host[key][w][a*self.unit:(a+n)*self.unit] for w, a, n in spans])
+                aux[key] = torch.as_tensor(batch, device=self.slots.device)
+
+            profile("eval_forward", epoch)
+            with learner.amp_context():
+                logits, value = learner.policy_eval(obs, {"reward": aux["rewards"], "done": aux["terminals"]})
+                action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+
+            profile("eval_copy", epoch)
+            fields = dict(observations=obs, actions=action, values=value.flatten(), logprobs=logprob,
+                          rewards=aux["rewards"].clamp(-1, 1), terminals=aux["terminals"], truncations=aux["truncations"])
+            for key, batch in fields.items():
+                store = getattr(learner, key)
+                tail = store.shape[2:]
+                store.view(self.all_units, self.unit, horizon, *tail)[idx, :, tick] = (
+                    batch.reshape(count, self.unit, *tail).to(store.dtype))
+            # This synchronous action transfer also fences all reads from the workers' GPU slots.
+            actions = action.cpu().numpy()
+            cursor = 0
+            profile("eval_misc", epoch)
+            for w, a, n in spans:
+                end = cursor + n * self.unit
+                self.host["actions"][w][a*self.unit:(a+n)*self.unit] = actions[cursor:end]
+                cursor = end
+                if a == 0:
+                    learner.record_env_infos(self.ready[w])
+                self.offset[w] += n
+                if self.offset[w] == self.units_per_worker:
+                    self.offset[w] = 0
+                    self.generation[w] += 1
+                    del self.ready[w]
+                    self.connections[w].send("step")
+            learner.global_step += count * self.unit
+            position += count
+        if any(self.offset) or any(g != start + horizon for g in self.generation):
+            raise RuntimeError("Incomplete Drive trajectory")
+        profile.end()
+        return learner.stats
+
+    def close(self):
+        deadline = time.monotonic() + 20
+        for conn in self.connections:
+            try:
+                conn.send("close")
+            except (BrokenPipeError, EOFError, OSError):
+                pass
+        for w, conn in enumerate(self.connections):
+            if w not in self.ready and conn.poll(max(0, deadline - time.monotonic())):
+                try:
+                    conn.recv()
+                except (EOFError, OSError):
+                    pass
+        for proc in self.processes:
+            proc.join(max(0, deadline - time.monotonic()))
+            if proc.is_alive():
+                proc.terminate()
+        for proc in self.processes:
+            proc.join()
+        for conn in self.connections:
+            conn.close()
+        self.driver_env.close()

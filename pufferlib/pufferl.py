@@ -56,8 +56,11 @@ import signal  # Aggressively exit on ctrl+c
 
 signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
 
-# Assume advantage kernel has been built if CUDA compiler is available
-ADVANTAGE_CUDA = shutil.which("nvcc") is not None
+def require_cuda_advantage(device):
+    if (torch.device(device).type != "cuda" or not torch.cuda.is_available()
+            or not torch._C._dispatch_has_kernel_for_dispatch_key("pufferlib::compute_puff_advantage", "CUDA")):
+        raise RuntimeError("PufferL training requires the PufferLib CUDA advantage kernel on a CUDA device")
+
 
 TABLE_METRIC_KEYS = {
     "collision_counts",
@@ -176,6 +179,7 @@ VALIDATION_SPECS = (
 
 class PuffeRL:
     def __init__(self, config, vecenv, policy, logger=None, anchor_policy=None):
+        require_cuda_advantage(config["device"])
         # Backend perf optimization
         torch.set_float32_matmul_precision("high")
         torch.backends.cudnn.deterministic = config["torch_deterministic"]
@@ -423,7 +427,19 @@ class PuffeRL:
             return True
         return False
 
+    def record_env_infos(self, info):
+        for i in info:
+            for k, v in pufferlib.unroll_nested_dict(i):
+                if self.accumulate_table_metric(k, v):
+                    continue
+                elif isinstance(v, (list, tuple)):
+                    self.stats[k].extend(v)
+                else:
+                    self.stats[k].append(v)
+
     def evaluate(self):
+        if hasattr(self.vecenv, "collect"):
+            return self.vecenv.collect(self)
         profile = self.profile
         epoch = self.epoch
         profile("eval", epoch)
@@ -512,14 +528,7 @@ class PuffeRL:
                     action = np.clip(action, self.vecenv.action_space.low, self.vecenv.action_space.high)
 
             profile("eval_misc", epoch)
-            for i in info:
-                for k, v in pufferlib.unroll_nested_dict(i):
-                    if self.accumulate_table_metric(k, v):
-                        continue
-                    elif isinstance(v, (list, tuple)):
-                        self.stats[k].extend(v)
-                    else:
-                        self.stats[k].append(v)
+            self.record_env_infos(info)
 
             profile("env", epoch)
             self.vecenv.send(action)
@@ -682,7 +691,7 @@ class PuffeRL:
                 )
 
             profile("train_misc", epoch)
-            loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss + 0.01 * behavior_anchor_kl_div
+            loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss + 0.001 * behavior_anchor_kl_div
 
             # This breaks vloss clipping?
             if config["use_rnn"]:
@@ -1221,26 +1230,11 @@ class PuffeRL:
 def compute_puff_advantage(
     values, rewards, terminals, truncations, ratio, advantages, gamma, gae_lambda, vtrace_rho_clip, vtrace_c_clip
 ):
-    """CUDA kernel for puffer advantage with automatic CPU fallback. You need
-    nvcc (in cuda-dev-tools or in a cuda-dev docker base) for PufferLib to
-    compile the fast version."""
-
-    device = values.device
-    if not ADVANTAGE_CUDA:
-        values = values.cpu()
-        rewards = rewards.cpu()
-        terminals = terminals.cpu()
-        truncations = truncations.cpu()
-        ratio = ratio.cpu()
-        advantages = advantages.cpu()
-
+    if not values.is_cuda:
+        raise RuntimeError("PufferLib advantage requires CUDA tensors")
     torch.ops.pufferlib.compute_puff_advantage(
         values, rewards, terminals, truncations, ratio, advantages, gamma, gae_lambda, vtrace_rho_clip, vtrace_c_clip
     )
-
-    if not ADVANTAGE_CUDA:
-        return advantages.to(device)
-
     return advantages
 
 
@@ -1480,6 +1474,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch.cuda.set_device(local_rank)
         os.environ["CUDA_VISIBLE_DEVICES"] = str(local_rank)
 
+    require_cuda_advantage(args["train"]["device"])
+    print("PufferLib advantage kernel: CUDA", flush=True)
     if args["neptune"]:
         logger = NeptuneLogger(args)
     elif args["wandb"]:
@@ -1753,6 +1749,9 @@ def autotune(args=None, env_name=None, vecenv=None, policy=None):
 
 
 def load_env(env_name, args):
+    if args["vec"]["backend"] == "CudaDriveRollout":
+        from pufferlib.ocean.drive.cuda_rollout import CudaDriveRollout
+        return CudaDriveRollout(args)
     package = args["package"]
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)
@@ -1816,6 +1815,7 @@ def load_policy(args, vecenv, env_name=""):
         state_dict = torch.load(load_path, map_location=device)
         state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
         policy.load_state_dict(state_dict)
+        print(f"Loaded policy weights from {load_path}", flush=True)
         # state_path = os.path.join(*load_path.split('/')[:-1], 'state.pt')
         # optim_state = torch.load(state_path)['optimizer_state_dict']
         # pufferl.optimizer.load_state_dict(optim_state)

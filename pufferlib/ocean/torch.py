@@ -105,32 +105,26 @@ class Drive(nn.Module):
 
         return action, value
 
-def _wayformer_attention(attn, query, key_value=None, *, key_bias=None, use_fast=False):
-    """Apply MHA weights in batch-first layout, without MHA's sequence transposes."""
+def _wayformer_attention(attn, query, key_value=None, *, key_bias=None):
+    """Apply MHA weights in batch-first layout, without MHA's sequence transposes.
+
+    This dense implementation is the reference; the packed B200 execution lives
+    in pufferlib/ocean/drive/wayformer.py.
+    """
     batch, length, width = query.shape
     heads = attn.num_heads
     head_dim = width // heads
     if key_value is None:
         qkv = F.linear(query, attn.in_proj_weight, attn.in_proj_bias)
-        if use_fast:
-            from pufferlib.ocean.drive.wayformer_attention import packed_attention
-
-            output = packed_attention(qkv.reshape(batch, length, 3, heads, head_dim), key_bias)
-            output = output.transpose(1, 2).reshape(batch, length, width)
-            return F.linear(output, attn.out_proj.weight, attn.out_proj.bias)
         q, k, v = qkv.reshape(batch, length, 3, heads, head_dim).permute(2, 0, 3, 1, 4).unbind(0)
     else:
         q = F.linear(query, attn.in_proj_weight[:width], attn.in_proj_bias[:width])
         kv = F.linear(key_value, attn.in_proj_weight[width:], attn.in_proj_bias[width:])
         q = q.reshape(batch, length, heads, head_dim).transpose(1, 2)
         k, v = kv.reshape(batch, key_value.size(1), 2, heads, head_dim).permute(2, 0, 3, 1, 4).unbind(0)
-    if use_fast:
-        from pufferlib.ocean.drive.wayformer_attention import attention
-        output = attention(q, k, v, key_bias)
-    else:
-        output = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=key_bias, dropout_p=attn.dropout if attn.training else 0.0,
-        )
+    output = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=key_bias, dropout_p=attn.dropout if attn.training else 0.0,
+    )
     output = output.transpose(1, 2).reshape(batch, length, width)
     return F.linear(output, attn.out_proj.weight, attn.out_proj.bias)
 
@@ -156,16 +150,17 @@ class SceneEncoderBlock(torch.nn.Module):
         return x + mlp_out
 
 class SceneEncoder(torch.nn.Module):
-    def __init__(self, ego_dim=98, hidden_dim=256, num_blocks=4):
+    def __init__(self, ego_dim=99, hidden_dim=256, num_blocks=4):
         super().__init__()
         self.ego_dim = ego_dim
-        if ego_dim not in (98, 101):
+        if ego_dim not in (98, 99, 101, 102):
             raise ValueError("Unsupported Drive ego layout; regenerate observations and retrain old checkpoints")
         # All pose, speed and selected-command history belongs to this one token.
-        self.ego_state_indices = list(range(9, 15)) + list(range(21, ego_dim))
-        self.goal_indices = [15, 16, 19, 20]
-        self.next_goal_indices = [17, 18, 19, 20]
-        self.reward_pref_indices = list(range(9))
+        has_priority = ego_dim in (99, 102)
+        self.ego_state_indices = list(range(9 + has_priority, 15 + has_priority)) + list(range(21 + has_priority, ego_dim))
+        self.goal_indices = [16, 17, 20, 21] if has_priority else [15, 16, 19, 20]
+        self.next_goal_indices = [18, 19, 20, 21] if has_priority else [17, 18, 19, 20]
+        self.reward_pref_indices = [0, 1, *range(3, 10), 2] if has_priority else list(range(9))
         self.map_proj = torch.nn.Sequential(
             torch.nn.Linear(14, hidden_dim),
             torch.nn.ReLU()
@@ -281,7 +276,6 @@ class TrajectoryDecoder(torch.nn.Module):
         return action, value
 
 class Wayformer(torch.nn.Module):
-    _attention = staticmethod(_wayformer_attention)
 
     def __init__(self, env=None, ego_dim=None, action_dim=None, compress_padding=True, **kwargs):
         super().__init__()

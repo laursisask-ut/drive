@@ -77,6 +77,93 @@ void CloseVideo(VideoRecorder *recorder) {
     waitpid(recorder->pid, NULL, 0);
 }
 
+static void draw_priority_gate(float x, float y, float dx, float dy, Color color) {
+    Vector3 base = {x, y, 1.3f};
+    Vector3 tip = {x + 2.5f * dx, y + 2.5f * dy, base.z};
+    Vector3 left = {-dy, dx, 0};
+    DrawTriangle3D(Vector3Subtract(base, left), tip, Vector3Add(base, left), color);
+}
+
+static void draw_priority_crosswalks(const PriorityTracker* tracker, Camera3D camera, Color shade) {
+    int height = GetRenderHeight();
+    if (!tracker->crosswalk_count || height <= 0 || camera.fovy <= 0) return;
+    double pixel = (double)camera.fovy / height;
+    double half_width = .5 * GetRenderWidth() * pixel;
+    double xmin = camera.target.x - half_width, xmax = camera.target.x + half_width;
+    double ymin = camera.target.y - .5 * camera.fovy;
+
+    // Clip one horizontal span per visible pixel row against the reward
+    // footprint. A bent crossing can cover several disjoint spans on a row.
+    rlBegin(RL_QUADS);
+    rlColor4ub(shade.r, shade.g, shade.b, shade.a);
+    for (int i = crosswalk_first_candidate(tracker, xmin); i < tracker->crosswalk_count; i++) {
+        const PriorityShape* shape = &tracker->crosswalks[i].shape;
+        if (shape->xmin > xmax) break;
+        double left = fmax(xmin, shape->xmin), right = fmin(xmax, shape->xmax);
+        if (left >= right || shape->ymax < ymin || shape->ymin > ymin + camera.fovy) continue;
+        int first = (int)fmax(0, floor((shape->ymin - ymin) / pixel));
+        int end = (int)fmin(height, ceil((shape->ymax - ymin) / pixel));
+        for (int row = first; row < end; row++) {
+            double y = ymin + (row + .5) * pixel;
+            double start = 0, enter, leave;
+            while (crosswalk_clip(shape, left, y, right, y, start, &enter, &leave)) {
+                float x0 = left + fmax(0, enter) * (right - left);
+                float x1 = left + fmin(1, leave) * (right - left);
+                float y0 = ymin + row * pixel, y1 = ymin + (row + 1) * pixel;
+                rlVertex3f(x0, y0, 0);
+                rlVertex3f(x1, y0, 0);
+                rlVertex3f(x1, y1, 0);
+                rlVertex3f(x0, y1, 0);
+                if (leave >= 1) break;
+                start = nextafter(leave, INFINITY);
+            }
+        }
+    }
+    rlEnd();
+}
+
+static void draw_priority_rules(const Drive* env, bool* owed_priority, Camera3D camera) {
+    memset(owed_priority, 0, env->num_objects * sizeof(*owed_priority));
+    if (!env->priority_tracker) return;
+    for (int i = 0; i < env->priority_tracker->crosswalk_debt_count; i++)
+        owed_priority[env->priority_tracker->crosswalk_debts[i].blocker] = true;
+    static const Color gate_colors[] = {
+        [PRIORITY_YIELD] = RED,
+        [PRIORITY_MAIN] = GREEN,
+        [PRIORITY_RIGHT] = PINK,
+        [PRIORITY_SIGNAL] = SKYBLUE,
+    };
+    const Color shade = Fade(YELLOW, 0.25f);
+    draw_priority_crosswalks(env->priority_tracker, camera, shade);
+    for (size_t index = 0; index < PRIORITY_AREAS; index++) {
+        const PriorityAreaState* area = &env->priority_tracker->areas[index];
+        if (!area->enabled) continue;
+        for (int i = 0; i < area->debt_count; i++)
+            owed_priority[area->debts[i].blocker] = true;
+        const PriorityShape* shape = &priority_shapes[index];
+        const PriorityPoint* vertices = priority_vertices + shape->vertex;
+        Vector3 origin = {vertices[0].x, vertices[0].y, 0};
+        for (int vertex = 1; vertex + 1 < shape->vertices; vertex++) {
+            Vector3 current = {vertices[vertex].x, vertices[vertex].y, 0};
+            Vector3 next = {vertices[vertex + 1].x, vertices[vertex + 1].y, 0};
+            DrawTriangle3D(origin, next, current, shade);
+        }
+        for (int idx = shape->gate; idx < shape->gate + shape->gates; idx++) {
+            const PriorityGate* gate = &priority_gates[idx];
+            int role = priority_role(env, idx);
+            if (!shape->ring_points || role != PRIORITY_MAIN)
+                draw_priority_gate(gate->x, gate->y, gate->dx, gate->dy, gate_colors[role]);
+        }
+        for (int i = shape->loop; i < shape->loop + shape->loops; i++) {
+            const PriorityLoop* loop = &priority_loops[i];
+            const PriorityPoint* p = priority_loop_vertices + loop->vertex;
+            for (int j = 0, k = loop->vertices - 1; j < loop->vertices; k = j++) {
+                DrawLine3D((Vector3){p[k].x, p[k].y, 1.3f}, (Vector3){p[j].x, p[j].y, 1.3f}, GREEN);
+            }
+        }
+    }
+}
+
 static void draw_ttc_trajectories(Drive* env) {
     int steps = ttc_prediction_steps(env, SAFETY_TIME_SECONDS);
     TTCPose points[steps + 1];
@@ -131,6 +218,7 @@ void renderTopDownView(Drive* env, Client* client, float map_height, int obs, in
     ClearBackground(road);
     BeginMode3D(camera);
     rlEnableDepthTest();
+    if (client->owed_priority) draw_priority_rules(env, client->owed_priority, camera);
 
     // Draw human replay trajectories if enabled
     if(log_trajectories){
@@ -392,6 +480,11 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
         }
 
         printf("Recording topdown view...\n");
+        const char* show_priority_rules = getenv("SHOW_PRIORITY_RULES");
+        if (show_priority_rules && strcmp(show_priority_rules, "1") == 0 && env.priority_tracker) {
+            client->owed_priority = calloc(env.num_objects, sizeof(*client->owed_priority));
+            if (!client->owed_priority && env.num_objects) abort();
+        }
         for (int i = 0; i <= frame_count; i++) {
             if (i % frame_skip == 0) {
                 renderTopDownView(&env, client, map_height, 0, 0, 0, frame_count, NULL, log_trajectories, show_grid, reward_log);
@@ -409,6 +502,11 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
 
     printf("Wrote %d frames in %.2f seconds (%.2f FPS) to %s \n",
            rendered_frames, elapsedTime, writeFPS, filename_topdown);
+    if (render_topdown && env.num_exit_orders > 0 && env.log.n > 0) {
+        printf("priority_violations=%.0f collision_rate=%.6f offroad_rate=%.6f\n",
+               env.log.priority_violations, env.log.collision_rate / env.log.n,
+               env.log.offroad_rate / env.log.n);
+    }
 
     if (render_topdown) {
         CloseVideo(&topdown_recorder);
@@ -416,6 +514,7 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
     CloseWindow();
 
     // Clean up resources
+    free(client->owed_priority);
     free(client);
     free_allocated(&env);
     torch_model_free(net);
