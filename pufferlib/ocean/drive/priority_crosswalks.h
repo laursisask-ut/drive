@@ -93,11 +93,6 @@ static void crosswalk_index_visit(PriorityCrosswalk* area, int actor, const Enti
     }
 }
 
-static int crosswalk_valid_sample(const Entity* replay, int t) {
-    return (!replay->traj_valid || replay->traj_valid[t]) &&
-           priority_position(replay->traj_x[t], replay->traj_y[t]);
-}
-
 // Replay poses are immutable across resets. Index each continuous valid visit
 // once, including its sub-tick exit. Invalid gaps never become crossing paths.
 static void crosswalk_index_replays(const Drive* env, PriorityTracker* tracker) {
@@ -107,10 +102,10 @@ static void crosswalk_index_replays(const Drive* env, PriorityTracker* tracker) 
         const Entity* replay = &env->entities[actor];
         if (replay->active_agent || !replay->traj_x || !replay->traj_y) continue;
         for (int begin = 0; begin < replay->array_size;) {
-            if (!crosswalk_valid_sample(replay, begin)) { begin++; continue; }
+            if (!priority_valid_replay_sample(replay, begin)) { begin++; continue; }
             int end = begin;
             float xmin = replay->traj_x[begin], xmax = xmin, ymin = replay->traj_y[begin], ymax = ymin;
-            while (end + 1 < replay->array_size && crosswalk_valid_sample(replay, end+1)) {
+            while (end + 1 < replay->array_size && priority_valid_replay_sample(replay, end+1)) {
                 end++;
                 xmin = fminf(xmin, replay->traj_x[end]); xmax = fmaxf(xmax, replay->traj_x[end]);
                 ymin = fminf(ymin, replay->traj_y[end]); ymax = fmaxf(ymax, replay->traj_y[end]);
@@ -148,7 +143,7 @@ static void crosswalk_refresh_debts(Drive* env) {
     tracker->crosswalk_debt_count = 0;
     double now = env->timestep, until = now + CROSSWALK_LOOKAHEAD_SECONDS / env->dt;
     PriorityPathSearch* search = &tracker->path_search;
-    PriorityPath* path = &search->paths[0];
+    PriorityPath* path = &search->path;
     for (int slot = 0; slot < env->active_agent_count; slot++) {
         const Entity* car = &env->entities[env->active_agent_indices[slot]];
         if (!priority_valid_vehicle(car)) continue;
@@ -175,8 +170,7 @@ static void crosswalk_refresh_debts(Drive* env) {
                 }
                 if (road < 0) break;
                 if (!traced) {
-                    priority_collect_lane_paths(env, shape, car, car->width, road, segment, fraction, reach,
-                                                NULL, 0, search, path);
+                    priority_collect_lane_paths(env, shape, car, road, segment, fraction, reach, NULL, search);
                     traced = 1;
                 }
                 if (!path->count) break;

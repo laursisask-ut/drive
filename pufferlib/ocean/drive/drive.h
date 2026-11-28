@@ -706,11 +706,14 @@ static inline float compute_speed_limit_reward(const Drive* env, const Entity* a
     if (agent->current_lane_idx >= 0 && agent->current_lane_idx < env->num_roads) {
         speed_limit = road_speed_limit(&env->static_road_entities[agent->current_lane_idx]);
     }
-    if (speed > 1.1f * speed_limit) return -agent->speed_limit_coefficient;
-
     float max_speed = agent->max_speed > 0.0f ? fminf(agent->max_speed, MAX_SPEED) : MAX_SPEED;
-    float min_reward_speed = max_speed < speed_limit ? 0.99f * max_speed : 0.9f * speed_limit;
-    return speed >= min_reward_speed ? agent->speed_limit_coefficient : 0.0f;
+    float target_speed = fminf(speed_limit, max_speed);
+    if (speed <= 0.9f * target_speed) return 0.0f;
+    if (speed >= 1.2f * target_speed) return -agent->speed_limit_coefficient;
+
+    // One quarter-wave per 10% of target speed, crossing zero at 110%.
+    float phase = (1.1f * target_speed - speed) / target_speed * (5.0f * PI);
+    return agent->speed_limit_coefficient * sinf(phase);
 }
 
 typedef struct {
@@ -1826,7 +1829,7 @@ int checkNeighbors(Drive* env, float x, float y, GridMapEntity* entity_list, int
     return entity_list_count;
 }
 
-int check_aabb_collision(Entity* car1, Entity* car2) {
+int check_aabb_collision(const Entity* car1, const Entity* car2) {
     // Get car corners in world space
     float cos1 = car1->heading_x;
     float sin1 = car1->heading_y;
@@ -2043,6 +2046,30 @@ static void predict_vehicle_trajectory(Drive* env, const Entity* vehicle,
     }
 }
 
+static inline int vehicle_boxes_overlap(const TTCPose* a, float a_length, float a_width,
+                                        const TTCPose* b, float b_length, float b_width) {
+    float dx = b->x - a->x, dy = b->y - a->y;
+    const float axes[4][2] = {
+        {a->heading_x, a->heading_y}, {-a->heading_y, a->heading_x},
+        {b->heading_x, b->heading_y}, {-b->heading_y, b->heading_x}
+    };
+    for (int i = 0; i < 4; i++) {
+        float ax = axes[i][0], ay = axes[i][1];
+        float extent = 0.5f * (
+            a_length * fabsf(ax * a->heading_x + ay * a->heading_y) +
+            a_width * fabsf(-ax * a->heading_y + ay * a->heading_x) +
+            b_length * fabsf(ax * b->heading_x + ay * b->heading_y) +
+            b_width * fabsf(-ax * b->heading_y + ay * b->heading_x));
+        // Lane interpolation can accumulate a few micrometers of roundoff.
+        if (fabsf(dx * ax + dy * ay) > extent + 1e-5f) return 0;
+    }
+    return 1;
+}
+
+typedef struct ActorObservationGrid ActorObservationGrid;
+static int nearby_actor_indices(const Drive* env, const ActorObservationGrid* grid,
+                                const Entity* ego, float radius, int* indices);
+
 #include "priority_reward.h"
 
 // Separating-axis test at each predicted pose, including its changing heading.
@@ -2055,26 +2082,7 @@ static float vehicle_time_to_collision(const Drive* env, const Entity* ego, cons
         float time = fminf(step * env->dt, horizon);
         const TTCPose* a = &ego_path[step];
         const TTCPose* b = &other_path[step];
-        float dx = b->x - a->x, dy = b->y - a->y;
-        const float axes[4][2] = {
-            {a->heading_x, a->heading_y}, {-a->heading_y, a->heading_x},
-            {b->heading_x, b->heading_y}, {-b->heading_y, b->heading_x}
-        };
-        int overlaps = 1;
-        for (int i = 0; i < 4; i++) {
-            float ax = axes[i][0], ay = axes[i][1];
-            float extent = 0.5f * (
-                ego->length * fabsf(ax * a->heading_x + ay * a->heading_y) +
-                ego->width * fabsf(-ax * a->heading_y + ay * a->heading_x) +
-                other->length * fabsf(ax * b->heading_x + ay * b->heading_y) +
-                other->width * fabsf(-ax * b->heading_y + ay * b->heading_x));
-            // Lane interpolation can accumulate a few micrometers of roundoff.
-            if (fabsf(dx * ax + dy * ay) > extent + 1e-5f) {
-                overlaps = 0;
-                break;
-            }
-        }
-        if (overlaps) return time;
+        if (vehicle_boxes_overlap(a, ego->length, ego->width, b, other->length, other->width)) return time;
     }
     return INFINITY;
 }
@@ -2828,7 +2836,7 @@ void init(Drive* env){
     env->logs_capacity = env->active_agent_count;
     set_start_position(env);
     init_priority_tracker(env);
-    update_priority_tracker(env, 1);
+    update_priority_tracker(env, 1, NULL);
     init_goal_positions(env);
     env->logs = (Log*)calloc(env->active_agent_count, sizeof(Log));
     env->collision_counts = (int*)calloc(COLLISION_COUNT_BUCKETS, sizeof(int));
@@ -3376,13 +3384,13 @@ typedef struct {
 } ActorObservationPartners;
 
 // Zero-initialize before the first build; release the cache after the last use.
-typedef struct {
+struct ActorObservationGrid {
     int heads[ACTOR_OBSERVATION_BUCKETS];
     int next[MAX_AGENTS];
     int usable;
     ActorObservationPartners* partners;
     int partner_capacity;
-} ActorObservationGrid;
+};
 
 static inline float actor_detection_distance(const Entity* entity) {
     return entity->object_detection_distance > 0.0f ? entity->object_detection_distance : 50.0f;
@@ -3443,11 +3451,10 @@ static void free_actor_observation_grid(ActorObservationGrid* grid) {
     grid->usable = 0;
 }
 
-static int nearby_observation_actors(const Drive* env, const ActorObservationGrid* grid,
-                                    const Entity* ego, int* indices) {
+static int nearby_actor_indices(const Drive* env, const ActorObservationGrid* grid,
+                                const Entity* ego, float radius, int* indices) {
     int count = 0;
     if (ego->respawn_timestep != -1) return 0;
-    float radius = actor_detection_distance(ego);
     int min_x, max_x, min_y, max_y;
     if (!grid->usable ||
         !actor_observation_cell(ego->x - radius, &min_x) ||
@@ -3482,6 +3489,11 @@ static int nearby_observation_actors(const Drive* env, const ActorObservationGri
         }
     }
     return count;
+}
+
+static int nearby_observation_actors(const Drive* env, const ActorObservationGrid* grid,
+                                     const Entity* ego, int* indices) {
+    return nearby_actor_indices(env, grid, ego, actor_detection_distance(ego), indices);
 }
 
 static int observation_actor_requires_visibility(Entity* ego, Entity* other) {
@@ -4084,7 +4096,7 @@ void c_reset(Drive* env){
     set_start_position(env);
     init_traffic_lights(env);
     record_replay_trajectories(env);
-    update_priority_tracker(env, 1);
+    update_priority_tracker(env, 1, NULL);
     for(int x = 0;x<env->active_agent_count; x++){
         env->logs[x] = (Log){0};
         int agent_idx = env->active_agent_indices[x];
@@ -4159,11 +4171,16 @@ void respawn_agent(Drive* env, int agent_idx){
     reset_hidden_vehicles(&env->entities[agent_idx]);
 }
 
-float compute_distance_to_goal(Entity* e) {
-    // Compute distance from the goal to the closest point on the vehicle
-    // This is needed for really large vehicles like buses that otherwise
-    // may have hard time going through the goals.
+static bool is_final_goal(const Entity* e, bool short_term) {
+    return short_term ? e->goal_timestep >= e->array_size - 1
+                      : e->multi_goal_idx >= e->multi_goal_count - 1;
+}
 
+static float distance_to_goal(const Entity* e, bool final_goal) {
+    if (final_goal)
+        return relative_distance_2d(e->x, e->y, e->goal_position_x, e->goal_position_y);
+
+    // Large vehicles can pass intermediate goals with any part of the body.
     float cos_heading = e->heading_x;
     float sin_heading = e->heading_y;
 
@@ -4176,6 +4193,10 @@ float compute_distance_to_goal(Entity* e) {
     float dx = fmaxf(fabsf(rel_goal_x) - 0.5f * e->length, 0.0f);
     float dy = fmaxf(fabsf(rel_goal_y) - 0.5f * e->width, 0.0f);
     return sqrtf(dx * dx + dy * dy);
+}
+
+float compute_distance_to_goal(Entity* e) {
+    return distance_to_goal(e, is_final_goal(e, short_term_goals()));
 }
 
 void c_step(Drive* env){
@@ -4224,6 +4245,7 @@ void c_step(Drive* env){
     }
     ActorObservationGrid actor_grid = {0};
     build_actor_observation_grid(env, &actor_grid);
+    bool short_term = short_term_goals();
     for(int i = 0; i < env->active_agent_count; i++){
         int agent_idx = env->active_agent_indices[i];
         Entity* e = &env->entities[agent_idx];
@@ -4329,56 +4351,37 @@ void c_step(Drive* env){
             }
         }
 
-        float distance_to_goal = compute_distance_to_goal(&env->entities[agent_idx]);
+        bool final_goal = is_final_goal(e, short_term);
+        if (!e->reached_final_goal && (!final_goal || speed < 1.0f) &&
+            distance_to_goal(e, final_goal) < e->goal_radius) {
+            env->rewards[i] += env->reward_goal;
+            record_reward_component(env, i, REWARD_COMPONENT_GOAL, env->reward_goal);
+            env->logs[i].num_goals_reached += 1;
+            e->reached_goal_this_episode = 1;
+            e->metrics_array[REACHED_GOAL_IDX] = 1.0f;
+            e->reached_final_goal = final_goal;
 
-        // Reward agent if it is within X meters of goal
-        if (!env->entities[agent_idx].reached_final_goal && distance_to_goal < env->entities[agent_idx].goal_radius) {
-            if (short_term_goals()) {
-                env->rewards[i] += env->reward_goal;
-                record_reward_component(env, i, REWARD_COMPONENT_GOAL, env->reward_goal);
-                env->logs[i].num_goals_reached += 1;
-                env->entities[agent_idx].reached_goal_this_episode = 1;
-                env->entities[agent_idx].metrics_array[REACHED_GOAL_IDX] = 1.0f;
-                if (env->entities[agent_idx].goal_timestep < env->entities[agent_idx].array_size - 1) {
-                    int t = fmin(env->entities[agent_idx].goal_timestep + 80,
-                        env->entities[agent_idx].array_size - 1);
-                    env->entities[agent_idx].goal_timestep = t;
-                    env->entities[agent_idx].goal_position_x = env->entities[agent_idx].traj_x[t];
-                    env->entities[agent_idx].goal_position_y = env->entities[agent_idx].traj_y[t];
-                } else {
-                    env->entities[agent_idx].reached_final_goal = 1;
-                }
-            } else if (env->entities[agent_idx].multi_goal_count > 0) {
-                // The vehicle must slow down to 1 m/s to obtain the last goal reward
-                if (speed < 1 || env->entities[agent_idx].multi_goal_idx < env->entities[agent_idx].multi_goal_count - 1) {
-                    float reward = env->reward_goal;
-                    env->rewards[i] += reward;
-                    record_reward_component(env, i, REWARD_COMPONENT_GOAL, reward);
-                    env->entities[agent_idx].sampled_new_goal = 1;
-                    env->logs[i].num_goals_reached += 1;
-                    env->entities[agent_idx].reached_goal_this_episode = 1;
-                    env->entities[agent_idx].metrics_array[REACHED_GOAL_IDX] = 1.0f;
-
-                    int goal_idx = ++env->entities[agent_idx].multi_goal_idx;
-                    if (goal_idx < env->entities[agent_idx].multi_goal_count) {
-                        env->entities[agent_idx].goal_position_x = env->entities[agent_idx].multi_goal_position_x[goal_idx];
-                        env->entities[agent_idx].goal_position_y = env->entities[agent_idx].multi_goal_position_y[goal_idx];
-                        env->entities[agent_idx].goal_position_z = env->entities[agent_idx].multi_goal_position_z[goal_idx];
-                    } else {
-                        env->entities[agent_idx].reached_final_goal = 1;
-                    }
+            if (short_term) {
+                if (!final_goal) {
+                    int t = fmin(e->goal_timestep + 80, e->array_size - 1);
+                    e->goal_timestep = t;
+                    e->goal_position_x = e->traj_x[t];
+                    e->goal_position_y = e->traj_y[t];
                 }
             } else {
-                env->rewards[i] += env->reward_goal;
-                record_reward_component(env, i, REWARD_COMPONENT_GOAL, env->reward_goal);
-                env->entities[agent_idx].sampled_new_goal = 1;
-                env->logs[i].num_goals_reached += 1;
-                env->entities[agent_idx].reached_goal_this_episode = 1;
-                env->entities[agent_idx].metrics_array[REACHED_GOAL_IDX] = 1.0f;
-                env->terminals[i] = 1;
-                env->entities[agent_idx].reached_final_goal = 1;
+                e->sampled_new_goal = 1;
+                if (e->multi_goal_count > 0) {
+                    int goal_idx = ++e->multi_goal_idx;
+                    if (!final_goal) {
+                        e->goal_position_x = e->multi_goal_position_x[goal_idx];
+                        e->goal_position_y = e->multi_goal_position_y[goal_idx];
+                        e->goal_position_z = e->multi_goal_position_z[goal_idx];
+                    }
+                } else {
+                    env->terminals[i] = 1;
+                }
             }
-	    }
+        }
 
         if (env->use_goal_generation && env->entities[agent_idx].sampled_new_goal) {
             compute_new_goal(env, agent_idx);
@@ -4395,7 +4398,7 @@ void c_step(Drive* env){
     }
 
     if (env->num_exit_orders > 0 && env->timestep < env->scenario_length) update_exit_orders(env);
-    update_priority_tracker(env, 0);
+    update_priority_tracker(env, 0, &actor_grid);
     record_replay_trajectories(env);
 
     compute_observations(env, &actor_grid);
@@ -4420,6 +4423,75 @@ typedef struct AgentLabel {
     bool visible;
 } AgentLabel;
 
+enum { HIGHLIGHT_NONE, HIGHLIGHT_MAIN_ROAD_APPROACH, HIGHLIGHT_PRIORITY_CONFLICT };
+
+typedef struct { int index, signed_yield; } PriorityViewArea;
+
+// Policy visits retain their entry gate. For replay vehicles recover the entry
+// from recorded poses, so turning inside the junction cannot change their role.
+static int priority_view_on_main_road(const Drive* env, int index, int actor) {
+    const PriorityVisit* visit = priority_find_visit(&env->priority_tracker->areas[index], actor);
+    if (visit) return visit->role == PRIORITY_MAIN;
+    const PriorityShape* shape = &priority_shapes[index];
+    const Entity* car = &env->entities[actor];
+    float x = car->x, y = car->y, hx = car->heading_x, hy = car->heading_y;
+    int seed = 1;
+    int t = env->timestep;
+    if (!car->active_agent && car->traj_heading && t >= env->init_steps && t < car->array_size &&
+        priority_valid_replay_sample(car, t)) {
+        while (t > env->init_steps && priority_valid_replay_sample(car, t-1) &&
+               priority_inside(shape, car->traj_x[t-1], car->traj_y[t-1])) t--;
+        x = car->traj_x[t];
+        y = car->traj_y[t];
+        hx = cosf(car->traj_heading[t]);
+        hy = sinf(car->traj_heading[t]);
+        double entry, leave;
+        if (t > env->init_steps && priority_valid_replay_sample(car, t-1) &&
+            priority_clip_segment_from(shape, car->traj_x[t-1], car->traj_y[t-1], x, y, 0, &entry, &leave)) {
+            x = car->traj_x[t-1] + entry * (x - car->traj_x[t-1]);
+            y = car->traj_y[t-1] + entry * (y - car->traj_y[t-1]);
+            seed = 0;
+        }
+    }
+    int gate = priority_gate_at(shape, x, y, hx, hy, seed);
+    return gate >= 0 && priority_role(env, gate) == PRIORITY_MAIN;
+}
+
+static inline void highlight_main_road_approaches(Drive* env, const PriorityViewArea* areas,
+                                                 int area_count, uint8_t* highlights) {
+    const PriorityVisit yielding = {.role=PRIORITY_YIELD};
+    int count = env->active_agent_count + env->expert_static_car_count;
+    for (int i = 0; i < count; i++) {
+        int actor = i < env->active_agent_count ? env->active_agent_indices[i] :
+            env->expert_static_car_indices[i - env->active_agent_count];
+        const Entity* car = &env->entities[actor];
+        if (highlights[actor] != HIGHLIGHT_NONE || !priority_valid_vehicle(car)) continue;
+        double reach = priority_lookahead_distance(car);
+        double radius = reach + 4; // Allow the same lane projection offset as the reward.
+        double closest_remaining = -1;
+        int main_road = 0;
+        for (int j = 0; j < area_count; j++) {
+            const PriorityShape* shape = &priority_shapes[areas[j].index];
+            if (car->x + radius < shape->xmin || car->x - radius > shape->xmax ||
+                car->y + radius < shape->ymin || car->y - radius > shape->ymax) continue;
+            if (priority_inside(shape, car->x, car->y)) {
+                if (priority_view_on_main_road(env, areas[j].index, actor)) continue;
+                main_road = 0;
+                break;
+            }
+            const PriorityPath* path = priority_project_vehicle_path(env, shape, car, reach, &yielding);
+            if (!path || path->entry_gate < 0) continue;
+            int main = areas[j].signed_yield && priority_role(env, path->entry_gate) == PRIORITY_MAIN;
+            if (path->remaining_at_entry > closest_remaining ||
+                (path->remaining_at_entry == closest_remaining && !main)) {
+                closest_remaining = path->remaining_at_entry;
+                main_road = main;
+            }
+        }
+        if (main_road) highlights[actor] = HIGHLIGHT_MAIN_ROAD_APPROACH;
+    }
+}
+
 typedef struct Client Client;
 struct Client {
     float width;
@@ -4430,7 +4502,7 @@ struct Client {
     Camera3D camera;
     Model cars[6];
     int car_assignments[MAX_AGENTS];  // To keep car model assignments consistent per vehicle
-    bool* owed_priority;  // Optional top-down overlay, indexed by actor ID.
+    uint8_t* priority_highlights;  // Optional top-down overlay, indexed by actor ID.
     Vector3 default_camera_position;
     Vector3 default_camera_target;
 };
@@ -4991,8 +5063,8 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
 
             // Save current transform
             if(mode==1){
-                bool owed_priority = client->owed_priority && client->owed_priority[i];
-                if (is_expert && owed_priority) position.z += .1f; // Keep the pedestrian above crossing markings.
+                int highlight = client->priority_highlights ? client->priority_highlights[i] : HIGHLIGHT_NONE;
+                if (is_expert && highlight == HIGHLIGHT_PRIORITY_CONFLICT) position.z += .1f; // Above crossing markings.
                 float cos_heading = env->entities[i].heading_x;
                 float sin_heading = env->entities[i].heading_y;
 
@@ -5040,7 +5112,8 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
                 if (is_expert) car_color = GOLD;      // expert replay
                 if (is_active_agent) car_color = BLUE; // policy-controlled
                 if (is_active_agent && env->entities[i].collision_state > 0) car_color = RED;
-                if (owed_priority) {
+                if (highlight == HIGHLIGHT_MAIN_ROAD_APPROACH) car_color = GREEN;
+                if (highlight == HIGHLIGHT_PRIORITY_CONFLICT) {
                     car_color = (Color){139, 0, 0, 255};
                     if (is_expert) {
                         DrawTriangle3D(corners[0], corners[2], corners[1], car_color);
