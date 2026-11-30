@@ -1416,6 +1416,7 @@ void set_start_position(Drive* env){
         e->metrics_array[LANE_ALIGNED_IDX] = 0.0f; // lane aligned
         e->metrics_array[AVG_DISPLACEMENT_ERROR_IDX] = 0.0f; // avg displacement error
         e->metrics_array[LANE_LATERAL_OFFSET_IDX] = -100.0f;
+        e->current_lane_idx = -1;
         e->cumulative_displacement = 0.0f;
         e->displacement_sample_count = 0;
         e->respawn_timestep = -1;
@@ -3690,7 +3691,7 @@ static void apply_safety_penalties(Drive* env, ActorObservationGrid* actor_grid)
 }
 
 // Pure observation conversion: repeated calls never advance history.
-static void write_ego_observation(const Entity* e, int dynamics_model, float* obs) {
+static void write_ego_observation(const Drive* env, const Entity* e, float* obs) {
     const float c = e->heading_x, s = e->heading_y;
     // Safety penalties, comfort, then lane-following preferences.
     obs[0] = e->collision_reward_coefficient;
@@ -3729,30 +3730,32 @@ static void write_ego_observation(const Entity* e, int dynamics_model, float* ob
     obs[22] = e->lane_heading_angle_diff;
     obs[23] = e->metrics_array[LANE_LATERAL_OFFSET_IDX] > -100.0f
         ? e->metrics_array[LANE_LATERAL_OFFSET_IDX] / 4.0f : 0.0f;
+    obs[24] = (e->current_lane_idx >= 0 && e->current_lane_idx < env->num_roads
+        ? road_speed_limit(&env->static_road_entities[e->current_lane_idx]) : DEFAULT_SPEED_LIMIT) / MAX_SPEED;
     // Ten past poses (XY and heading cos/sin), speeds and selected commands.
     for (int k = 0; k < 10; k++) {
         int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - 1 - k) % EGO_HISTORY_CAPACITY;
         const float* h = e->ego_history[index];
         dx = h[0] - e->x;
         dy = h[1] - e->y;
-        obs[24 + 2*k] = (dx * c + dy * s) * 0.02f;
-        obs[24 + 2*k + 1] = (-dx * s + dy * c) * 0.02f;
-        obs[44 + 2*k] = h[2] * c + h[3] * s;
-        obs[44 + 2*k + 1] = h[3] * c - h[2] * s;
-        obs[64 + k] = h[4] / MAX_SPEED;
-        obs[79 + 2*k] = h[5];
-        obs[79 + 2*k + 1] = h[6];
+        obs[25 + 2*k] = (dx * c + dy * s) * 0.02f;
+        obs[25 + 2*k + 1] = (-dx * s + dy * c) * 0.02f;
+        obs[45 + 2*k] = h[2] * c + h[3] * s;
+        obs[45 + 2*k + 1] = h[3] * c - h[2] * s;
+        obs[65 + k] = h[4] / MAX_SPEED;
+        obs[80 + 2*k] = h[5];
+        obs[80 + 2*k + 1] = h[6];
     }
     // Speeds 20, 30, 40, 50 and 60 steps ago, adjacent to recent speeds.
     for (int k = 0; k < 5; k++) {
         int lag = 20 + 10*k;
         int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - lag) % EGO_HISTORY_CAPACITY;
-        obs[74 + k] = e->ego_history[index][4] / MAX_SPEED;
+        obs[75 + k] = e->ego_history[index][4] / MAX_SPEED;
     }
-    if (dynamics_model == JERK) {
-        obs[99] = e->steering_angle / M_PI;
-        obs[99 + 1] = e->a_long < 0 ? e->a_long / (-JERK_LONG[0]) : e->a_long / JERK_LONG[3];
-        obs[99 + 2] = e->a_lat / JERK_LAT[2];
+    if (env->dynamics_model == JERK) {
+        obs[100] = e->steering_angle / M_PI;
+        obs[100 + 1] = e->a_long < 0 ? e->a_long / (-JERK_LONG[0]) : e->a_long / JERK_LONG[3];
+        obs[100 + 2] = e->a_lat / JERK_LAT[2];
     }
 }
 
@@ -3843,7 +3846,7 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
 
         float cos_heading = ego_entity->heading_x;
         float sin_heading = ego_entity->heading_y;
-        write_ego_observation(ego_entity, env->dynamics_model, obs);
+        write_ego_observation(env, ego_entity, obs);
 
         // Relative Pos of other cars
         int obs_idx = ego_dim;
@@ -4160,6 +4163,7 @@ void respawn_agent(Drive* env, int agent_idx){
     env->entities[agent_idx].cumulative_displacement = 0.0f;
     env->entities[agent_idx].displacement_sample_count = 0;
     env->entities[agent_idx].respawn_timestep = env->timestep;
+    env->entities[agent_idx].current_lane_idx = -1;
     env->entities[agent_idx].a_long = 0.0f;
     env->entities[agent_idx].a_lat = 0.0f;
     env->entities[agent_idx].jerk_long = 0.0f;

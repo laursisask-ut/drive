@@ -19,7 +19,7 @@ model.load_state_dict(
 )
 model.eval()
 
-torch.onnx.export(model, (torch.zeros((1, 1940), dtype=torch.float32),), "transformer.onnx", input_names=["input"], output_names=["acceleration", "steering", "value"])
+torch.onnx.export(model, (torch.zeros((1, 1941), dtype=torch.float32),), "transformer.onnx", input_names=["input"], output_names=["acceleration", "steering", "value"])
 
 print("testing inference")
 
@@ -30,4 +30,4 @@ ort = onnxruntime.InferenceSession("transformer.onnx", providers=[
             })
         ])
 
-print(ort.run(None, {"input": np.zeros((1, 1940), dtype=np.float32)}))
+print(ort.run(None, {"input": np.zeros((1, 1941), dtype=np.float32)}))

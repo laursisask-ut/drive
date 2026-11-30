@@ -22,13 +22,10 @@ enum { PRIORITY_MAIN, PRIORITY_YIELD, PRIORITY_RIGHT, PRIORITY_SIGNAL };
 
 typedef struct {
     int actor, slot, gate, role;
-    int seen, penalized;
+    int penalized;
+    double entered, exited; // Fractions of this step. A continuing visit entered before zero.
     int on_ring, joined_ring; // First circulating tick during this visit, or INT_MAX.
 } PriorityVisit;
-typedef struct {
-    PriorityVisit* visits;
-    int count, capacity, enabled;
-} PriorityAreaState;
 // A span retains its original direction for collinear overlaps after clipping.
 typedef struct { double x, y, dx, dy, first, last; int exits; } PrioritySpan;
 typedef struct {
@@ -36,6 +33,7 @@ typedef struct {
     int count, capacity;
     int entry_gate; // Closest reachable entry before filtering by priority.
     double remaining_at_entry;
+    int through_junction; // For debt, the five-second budget applies only up to entry.
 } PriorityPath;
 typedef struct { int road, inside; double remaining; } PriorityPathLane;
 typedef struct {
@@ -43,6 +41,18 @@ typedef struct {
     PriorityPathLane* lanes;
     int count, capacity;
 } PriorityPathSearch;
+typedef struct {
+    int debtor, blocker;
+    double approach_reach;
+    PriorityPath driven[2]; // In-junction movement since this debt was acquired.
+    int crossed;
+} PriorityDebt;
+typedef struct {
+    PriorityVisit* visits;
+    int count, capacity, enabled;
+    PriorityDebt* debts;
+    int debt_count, debt_capacity;
+} PriorityAreaState;
 typedef struct {
     int actor, valid_from, leaves;
     double entry, exit;
@@ -64,6 +74,7 @@ typedef struct PriorityTracker {
     double next_refresh;
     Graph* fork_alternatives;
     PriorityPathSearch path_search;
+    PriorityPathSearch debt_search[2];
     PriorityCrosswalk* crosswalks;
     int crosswalk_count;
     CrosswalkDebt* crosswalk_debts;
@@ -90,18 +101,6 @@ static int priority_inside(const PriorityShape* shape, float x, float y) {
         if (dx * (y - vertices[prev].y) - dy * (x - vertices[prev].x) > .001f) return 0;
     }
     return 1;
-}
-
-static float priority_crossing(const PriorityShape* shape, const Entity* vehicle, int entering) {
-    float lo = 0, hi = 1;
-    for (int iter = 0; iter < 16; iter++) {
-        float mid = (lo + hi) * .5f;
-        float x = vehicle->prev_x + mid * (vehicle->x - vehicle->prev_x);
-        float y = vehicle->prev_y + mid * (vehicle->y - vehicle->prev_y);
-        int inside = priority_inside(shape, x, y);
-        if (inside == entering) hi = mid; else lo = mid;
-    }
-    return hi;
 }
 
 static int priority_gate_at(const PriorityShape* shape, float x, float y, float hx, float hy, int seed) {
@@ -228,6 +227,7 @@ static void priority_apply_penalty(Drive* env, int actor, int slot, float scale)
 static void init_priority_tracker(Drive* env) {
     PriorityTracker* tracker = calloc(1, sizeof(*tracker));
     if (!tracker) abort();
+    for (int side = 0; side < 2; side++) tracker->debt_search[side].path.through_junction = 1;
     memset(tracker->road_for_bar, -1, sizeof(tracker->road_for_bar));
     int matched = 0;
     for (int road = 0; road < env->num_roads; road++) {
@@ -264,31 +264,51 @@ static void init_priority_tracker(Drive* env) {
     } else free(tracker);
 }
 
-static void priority_observe(Drive* env, int slot, int reset) {
+static void priority_observe_area(Drive* env, int slot, int idx, int seed) {
     int actor = env->active_agent_indices[slot];
     const Entity* vehicle = &env->entities[actor];
-    int tile_x = (int)floorf(vehicle->x / 32), tile_y = (int)floorf(vehicle->y / 32);
-    unsigned bucket = ((uint32_t)tile_x * 73856093u ^ (uint32_t)tile_y * 19349663u) & 4095u;
-    for (int pos = priority_offsets[bucket]; pos < priority_offsets[bucket + 1]; pos++) {
-        int idx = priority_candidates[pos];
-        const PriorityShape* shape = &priority_shapes[idx];
-        PriorityAreaState* area = &env->priority_tracker->areas[idx];
-        if (!area->enabled || !priority_inside(shape, vehicle->x, vehicle->y)) continue;
-        PriorityVisit* visit = priority_find_visit(area, actor);
-        int on_ring = shape->ring_points && priority_circulating(shape, vehicle);
-        if (!visit) {
-            int seed = reset || !priority_position(vehicle->prev_x, vehicle->prev_y) ||
-                priority_inside(shape, vehicle->prev_x, vehicle->prev_y);
-            float at = seed ? -1 : priority_crossing(shape, vehicle, 1);
-            int gate = priority_gate(shape, vehicle, at, seed);
-            if (gate < 0 && !(seed && on_ring)) continue;
-            visit = priority_add_visit(area);
-            *visit = (PriorityVisit){.actor=actor, .slot=slot, .gate=gate,
-                .role=gate < 0 ? PRIORITY_MAIN : priority_role(env, gate), .joined_ring=INT_MAX};
-        }
-        visit->seen = 1;
-        visit->on_ring = on_ring;
-        if (on_ring && visit->joined_ring == INT_MAX) visit->joined_ring = env->timestep;
+    const PriorityShape* shape = &priority_shapes[idx];
+    PriorityAreaState* area = &env->priority_tracker->areas[idx];
+    if (!area->enabled) return;
+    int inside = priority_inside(shape, vehicle->x, vehicle->y);
+    double enter = -1, leave = INFINITY;
+    if (!seed && !priority_clip_segment_from(shape, vehicle->prev_x, vehicle->prev_y,
+            vehicle->x, vehicle->y, 0, &enter, &leave) && !inside) return;
+    if (!inside && (seed || leave <= fmax(0, enter))) {
+        // A car that ended the last step on the boundary can leave at time zero.
+        if (seed || leave != 0 || !priority_inside(shape, vehicle->prev_x, vehicle->prev_y)) return;
+    }
+    PriorityVisit* visit = priority_find_visit(area, actor);
+    int on_ring = inside && shape->ring_points && priority_circulating(shape, vehicle);
+    if (!visit) {
+        seed = seed || priority_inside(shape, vehicle->prev_x, vehicle->prev_y);
+        double at = seed ? -1 : fmax(0, enter);
+        int gate = priority_gate(shape, vehicle, at, seed);
+        if (gate < 0 && !(seed && on_ring)) return;
+        visit = priority_add_visit(area);
+        *visit = (PriorityVisit){.actor=actor, .slot=slot, .gate=gate, .entered=at,
+            .role=gate < 0 ? PRIORITY_MAIN : priority_role(env, gate), .joined_ring=INT_MAX};
+    }
+    visit->exited = inside ? INFINITY : leave;
+    visit->on_ring = on_ring;
+    if (on_ring && visit->joined_ring == INT_MAX) visit->joined_ring = env->timestep;
+}
+
+static void priority_observe(Drive* env, int slot, int reset) {
+    const Entity* car = &env->entities[env->active_agent_indices[slot]];
+    int seed = reset || !priority_position(car->prev_x, car->prev_y);
+    float x = seed ? car->x : car->prev_x, y = seed ? car->y : car->prev_y;
+    int xmin = floorf(fminf(x, car->x)/32), xmax = floorf(fmaxf(x, car->x)/32);
+    int ymin = floorf(fminf(y, car->y)/32), ymax = floorf(fmaxf(y, car->y)/32);
+    // Include visits whose entry and exit both fall between two sampled poses.
+    if ((int64_t)(xmax-xmin+1)*(ymax-ymin+1) > (int)PRIORITY_AREAS) {
+        for (int idx = 0; idx < (int)PRIORITY_AREAS; idx++) priority_observe_area(env, slot, idx, seed);
+        return;
+    }
+    for (int tx = xmin; tx <= xmax; tx++) for (int ty = ymin; ty <= ymax; ty++) {
+        unsigned bucket = ((uint32_t)tx * 73856093u ^ (uint32_t)ty * 19349663u) & 4095u;
+        for (int p = priority_offsets[bucket]; p < priority_offsets[bucket+1]; p++)
+            priority_observe_area(env, slot, priority_candidates[p], seed);
     }
 }
 
@@ -300,8 +320,8 @@ static double priority_lookahead_distance(const Entity* car) {
 
 // With a yielding entrant, report the closest gate and retain swept spans only
 // for higher-priority approaches. The result is reused at the next projection.
-static const PriorityPath* priority_project_vehicle_path(Drive* env, const PriorityShape* shape,
-        const Entity* car, double reach, const PriorityVisit* yielding) {
+static const PriorityPath* priority_project_path(Drive* env, const PriorityShape* shape,
+        const Entity* car, double reach, const PriorityVisit* yielding, PriorityPathSearch* search) {
     if (!(reach > 0) || car->vx*car->heading_x + car->vy*car->heading_y < 0) return NULL;
     if (yielding && priority_inside(shape, car->x, car->y)) return NULL;
     int segment = -1;
@@ -313,9 +333,13 @@ static const PriorityPath* priority_project_vehicle_path(Drive* env, const Prior
     float dy = lane->traj_y[segment+1] - lane->traj_y[segment];
     if (yielding && car->heading_x*dx + car->heading_y*dy < .9659258f * hypotf(dx, dy)) return NULL;
 
-    PriorityPathSearch* search = &env->priority_tracker->path_search;
     priority_collect_lane_paths(env, shape, car, road, segment, fraction, reach, yielding, search);
     return &search->path;
+}
+
+static const PriorityPath* priority_project_vehicle_path(Drive* env, const PriorityShape* shape,
+        const Entity* car, double reach, const PriorityVisit* yielding) {
+    return priority_project_path(env, shape, car, reach, yielding, &env->priority_tracker->path_search);
 }
 
 // A box at the center of a straight span, extended by the distance travelled,
@@ -351,6 +375,7 @@ static void priority_check_overlaps(Drive* env, int idx, const ActorObservationG
     unsigned char* blockers = env->priority_tracker->junction_blockers;
     for (int i = 0; i < area->count; i++) {
         PriorityVisit* visit = &area->visits[i];
+        if (isfinite(visit->exited)) continue;
         if (visit->role != PRIORITY_YIELD && visit->role != PRIORITY_RIGHT) continue;
         if (visit->penalized && !blockers) continue;
         const Entity* ego = &env->entities[visit->actor];
@@ -361,7 +386,9 @@ static void priority_check_overlaps(Drive* env, int idx, const ActorObservationG
             int actor = candidates[j];
             const Entity* other = &env->entities[actor];
             if (actor == visit->actor || !other->active_agent || !priority_valid_vehicle(other)) continue;
-            if (!priority_blocks_path(env, &priority_shapes[idx], visit, other, priority_find_visit(area, actor))) continue;
+            const PriorityVisit* physical = priority_find_visit(area, actor);
+            if (physical && isfinite(physical->exited)) physical = NULL;
+            if (!priority_blocks_path(env, &priority_shapes[idx], visit, other, physical)) continue;
             if (!visit->penalized) {
                 priority_apply_penalty(env, visit->actor, visit->slot, 1.0f);
                 visit->penalized = 1;
@@ -372,30 +399,56 @@ static void priority_check_overlaps(Drive* env, int idx, const ActorObservationG
     }
 }
 
+#include "priority_debts.h"
+
 static void update_priority_tracker(Drive* env, int reset, const ActorObservationGrid* grid) {
     PriorityTracker* tracker = env->priority_tracker;
     if (!tracker) return;
     if (tracker->has_junctions) {
-        if (reset) for (size_t i = 0; i < PRIORITY_AREAS; i++) tracker->areas[i].count = 0;
+        if (reset) for (size_t i = 0; i < PRIORITY_AREAS; i++) {
+            PriorityAreaState* area = &tracker->areas[i];
+            for (int d = 0; d < area->debt_count; d++) priority_free_debt(&area->debts[d]);
+            area->count = area->debt_count = 0;
+        }
         if (tracker->junction_blockers) memset(tracker->junction_blockers, 0, env->num_objects);
-        double max_reach = 0;
+        double max_reach = 0, max_approach = 0;
         for (int slot = 0; slot < env->active_agent_count; slot++) {
             const Entity* car = &env->entities[env->active_agent_indices[slot]];
             if (!priority_valid_vehicle(car)) continue;
             priority_observe(env, slot, reset);
-            max_reach = fmax(max_reach, priority_lookahead_distance(car) +
-                                        .5*hypot(car->length, car->width));
+            double reach = priority_lookahead_distance(car);
+            max_reach = fmax(max_reach, reach + .5*hypot(car->length, car->width));
+            if (!reset && priority_position(car->prev_x, car->prev_y)) {
+                int prev = (car->ego_history_head + EGO_HISTORY_CAPACITY - 1) % EGO_HISTORY_CAPACITY;
+                reach = fmax(reach, car->ego_history[prev][4] * PRIORITY_LOOKAHEAD_SECONDS);
+                reach += hypot(car->x - car->prev_x, car->y - car->prev_y);
+            }
+            max_approach = fmax(max_approach, reach);
         }
         for (size_t idx = 0; idx < PRIORITY_AREAS; idx++) {
             PriorityAreaState* area = &tracker->areas[idx];
+            if (!area->count) continue;
+            if (!reset) {
+                priority_check_overlaps(env, idx, grid, max_reach);
+                for (int i = 0; i < area->count; i++) {
+                    PriorityVisit* ego = &area->visits[i];
+                    if (ego->entered >= 0 && !ego->penalized && (ego->role == PRIORITY_YIELD || ego->role == PRIORITY_RIGHT))
+                        priority_accrue_debts(env, idx, ego, grid, max_approach);
+                }
+                int kept = 0;
+                for (int d = 0; d < area->debt_count; d++) {
+                    if (priority_keep_debt(env, idx, &area->debts[d])) area->debts[kept++] = area->debts[d];
+                    else priority_free_debt(&area->debts[d]);
+                }
+                area->debt_count = kept;
+            }
             int kept = 0;
             for (int i = 0; i < area->count; i++) {
-                if (!area->visits[i].seen) continue;
-                area->visits[i].seen = 0;
+                if (isfinite(area->visits[i].exited)) continue;
+                area->visits[i].entered = area->visits[i].exited = -1;
                 area->visits[kept++] = area->visits[i];
             }
             area->count = kept;
-            if (kept && !reset) priority_check_overlaps(env, idx, grid, max_reach);
         }
     }
     if (reset) tracker->crosswalk_debt_count = 0;
@@ -411,7 +464,12 @@ static void update_priority_tracker(Drive* env, int reset, const ActorObservatio
 
 static void free_priority_tracker(Drive* env) {
     if (!env->priority_tracker) return;
-    for (size_t idx = 0; idx < PRIORITY_AREAS; idx++) free(env->priority_tracker->areas[idx].visits);
+    for (size_t idx = 0; idx < PRIORITY_AREAS; idx++) {
+        PriorityAreaState* area = &env->priority_tracker->areas[idx];
+        for (int d = 0; d < area->debt_count; d++) priority_free_debt(&area->debts[d]);
+        free(area->visits);
+        free(area->debts);
+    }
     free(env->priority_tracker->junction_blockers);
     for (int i = 0; i < env->priority_tracker->crosswalk_count; i++) {
         free(env->priority_tracker->crosswalks[i].shape.crosswalk);
@@ -421,6 +479,7 @@ static void free_priority_tracker(Drive* env) {
     free(env->priority_tracker->crosswalk_debts);
     freeTopologyGraph(env->priority_tracker->fork_alternatives);
     priority_free_path_search(&env->priority_tracker->path_search);
+    for (int side = 0; side < 2; side++) priority_free_path_search(&env->priority_tracker->debt_search[side]);
     free(env->priority_tracker);
     env->priority_tracker = NULL;
 }

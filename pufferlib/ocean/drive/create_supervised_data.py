@@ -80,16 +80,16 @@ def write_history(data, t, x, y, heading, speed, policy_actions):
     past_steps = np.maximum(t - np.arange(1, 11), 0)
     cosine, sine = np.cos(heading[t]), np.sin(heading[t])
     dx, dy = x[past_steps] - x[t], y[past_steps] - y[t]
-    positions = data[24:44].reshape(-1, 2)
+    positions = data[25:45].reshape(-1, 2)
     positions[:, 0] = (dx * cosine + dy * sine) * 0.02
     positions[:, 1] = (-dx * sine + dy * cosine) * 0.02
     delta = heading[past_steps] - heading[t]
-    headings = data[44:64].reshape(-1, 2)
+    headings = data[45:65].reshape(-1, 2)
     headings[:, 0], headings[:, 1] = np.cos(delta), np.sin(delta)
-    data[64:74] = speed[past_steps] / 27.7
+    data[65:75] = speed[past_steps] / 27.7
     # Older speed samples repeat the initial speed if they predate the scenario.
-    data[74:79] = speed[np.maximum(t - np.array([20, 30, 40, 50, 60]), 0)] / 27.7
-    commands = data[79:99].reshape(10, 2)
+    data[75:80] = speed[np.maximum(t - np.array([20, 30, 40, 50, 60]), 0)] / 27.7
+    commands = data[80:100].reshape(10, 2)
     commands[:] = 0  # Normalized physical zero: no acceleration or steering.
     count = min(t, 10)
     commands[:count] = policy_actions[t-count:t][::-1]
@@ -195,6 +195,7 @@ def process_scenario(filepath):
         centerline_search_box = BoundingBox2d(BasicPoint2d(ego_x - 10, ego_y - 10), BasicPoint2d(ego_x + 10, ego_y + 10))
         lateral_offset = None
         lane_heading_angle_diff = None
+        speed_limit_kph = 50.0
         for lanelet in lanelet2_map.laneletLayer.search(centerline_search_box):
             if (
                 not hide_centerline
@@ -204,6 +205,7 @@ def process_scenario(filepath):
                 arc = toArcCoordinates(to2D(lanelet.centerline), BasicPoint2d(ego_x, ego_y))
                 if abs(arc.distance) < 4 and (lateral_offset is None or abs(arc.distance) < abs(lateral_offset)):
                     lateral_offset = -arc.distance
+                    speed_limit_kph = float(lanelet.attributes["speed_limit"]) if "speed_limit" in lanelet.attributes else 50.0
 
                     r1 = fromArcCoordinates(to2D(lanelet.centerline), ArcCoordinates(arc.length, 0))
                     r2 = fromArcCoordinates(to2D(lanelet.centerline), ArcCoordinates(arc.length + 1, 0))
@@ -243,6 +245,7 @@ def process_scenario(filepath):
         data[21] = remaining >= 1
         data[22] = lane_heading_angle_diff
         data[23] = lateral_offset / 4.0
+        data[24] = (speed_limit_kph if speed_limit_kph > 0 else 50.0) / 3.6 / 27.7
         write_history(data, t, **trajectory, policy_actions=policy_actions)
 
         assert len(scenario["others"]) <= 63

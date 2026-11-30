@@ -3,6 +3,7 @@
 
 // Run:
 // xvfb-run -s "-screen 0 1280x720x24" ./agentpov experiments/../agent_00.bin
+// Set SHOW_SPEED_LIMIT=1 to label lanes with speed limits other than 50 km/h.
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -17,6 +18,8 @@
 
 #define DISPLAY_REWARD_COMPONENT_COUNT 12
 #define DISPLAY_ACTION_COMPONENT_COUNT 2
+#define ROAD_LANE 4
+#define MAX_SPEED_MPS 27.7f
 
 static const char *DISPLAY_REWARD_LABELS[DISPLAY_REWARD_COMPONENT_COUNT] = {
     "Goal",
@@ -54,6 +57,18 @@ static Color traffic_light_color_from_obs(float value) {
         return ORANGE;
     }
     return GREEN;
+}
+
+static void draw_lane_speed_limit(float normalized_limit, float x, float y, float zoom) {
+    long limit_kmh = lroundf(normalized_limit * MAX_SPEED_MPS * 3.6f);
+    if (limit_kmh <= 0 || limit_kmh == 50) return;
+
+    // Undo the POV's horizontal flip and zoom at the lane midpoint for legible text.
+    rlPushMatrix();
+    rlTranslatef(x, y, 0.0f);
+    rlScalef(-1.0f / zoom, 1.0f / zoom, 1.0f);
+    DrawText(TextFormat("%ld", limit_kmh), 3, -14, 12, WHITE);
+    rlPopMatrix();
 }
 
 static int write_all(int fd, const unsigned char *buf, size_t len) {
@@ -95,6 +110,8 @@ int main(int argc, char *argv[]) {
     const char* output_path = "pov.mp4";
     int output_path_set = 0;
     float camera_zoom = 8.0f;
+    const char *speed_limit_env = getenv("SHOW_SPEED_LIMIT");
+    const bool show_speed_limit = speed_limit_env && strcmp(speed_limit_env, "1") == 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--zoom") == 0) {
@@ -374,9 +391,11 @@ int main(int argc, char *argv[]) {
     const int other_agent_count = 63;
     const int road_segment_count = 200;
     int ego_dim = max_obs - other_agent_count * 7 - road_segment_count * 7;
-    // The speed-limit preference shifts state fields in the newer layouts.
-    int ego_state_shift = (ego_dim != 97 && ego_dim != 100) + priority_after_safety;
-    if (ego_dim < 97 || ego_dim > 102) {
+    // The priority marker distinguishes new classic (100) from legacy jerk (100).
+    bool has_lane_speed_limit = priority_after_safety && (ego_dim == 100 || ego_dim == 103);
+    int ego_state_shift = priority_after_safety ? 2 : (ego_dim != 97 && ego_dim != 100);
+    int history_start = 22 + ego_state_shift + has_lane_speed_limit;
+    if (ego_dim < 97 || ego_dim > 103 || (ego_dim == 103 && !priority_after_safety)) {
         fprintf(stderr, "invalid replay layout: max_obs=%d inferred ego_dim=%d\n", max_obs, ego_dim);
         free(obs_buf);
         free(reward_values);
@@ -453,7 +472,7 @@ int main(int argc, char *argv[]) {
         rlScalef(-1, 1, 1);
         float goal_x = obs[t][14 + ego_state_shift] / 0.005f;
         float goal_y = obs[t][15 + ego_state_shift] / 0.005f;
-        float speed = obs[t][8 + ego_state_shift] * 27.7f;
+        float speed = obs[t][8 + ego_state_shift] * MAX_SPEED_MPS;
         float steering_angle_degrees = obs[t][9 + ego_state_shift] * 0.667f * 180.0f / PI;
         float width = obs[t][11 + ego_state_shift] * 15.0f;
         float length = obs[t][12 + ego_state_shift] * 30.0f;
@@ -478,7 +497,7 @@ int main(int argc, char *argv[]) {
 
             int road_type = roundf(road_obs[6] + 4);
             Color color = WHITE;
-            if (road_type == 4) {
+            if (road_type == ROAD_LANE) {
                 color = GRAY;
             } else if (road_type == 6) {
                 color = (Color){220, 220, 220, 255};
@@ -502,6 +521,9 @@ int main(int argc, char *argv[]) {
                 color);
             DrawLineEx((Vector2){rel_x, rel_y}, (Vector2){rel_x + road_length * rel_heading_x, rel_y + road_length * rel_heading_y}, line_thickness, color);
             DrawLineEx((Vector2){rel_x, rel_y}, (Vector2){rel_x - road_length * rel_heading_x, rel_y - road_length * rel_heading_y}, line_thickness, color);
+            if (show_speed_limit && road_type == ROAD_LANE) {
+                draw_lane_speed_limit(road_obs[3], rel_x, rel_y, camera.zoom);
+            }
             valid_road_points++;
         }
 
@@ -510,8 +532,8 @@ int main(int argc, char *argv[]) {
         Vector2 previous = {0.0f, 0.0f};
         for (int k = 0; k < 10; k++) {
             Vector2 position = {
-                obs[t][22 + ego_state_shift + 2*k] / 0.02f,
-                obs[t][22 + ego_state_shift + 2*k + 1] / 0.02f,
+                obs[t][history_start + 2*k] / 0.02f,
+                obs[t][history_start + 2*k + 1] / 0.02f,
             };
             DrawLineEx(previous, position, 2.0f * line_thickness, GOLD);
             previous = position;

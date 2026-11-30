@@ -150,17 +150,16 @@ class SceneEncoderBlock(torch.nn.Module):
         return x + mlp_out
 
 class SceneEncoder(torch.nn.Module):
-    def __init__(self, ego_dim=99, hidden_dim=256, num_blocks=4):
+    def __init__(self, ego_dim=drive_obs.ego_features(), hidden_dim=256, num_blocks=4):
         super().__init__()
         self.ego_dim = ego_dim
-        if ego_dim not in (98, 99, 101, 102):
-            raise ValueError("Unsupported Drive ego layout; regenerate observations and retrain old checkpoints")
+        if ego_dim not in (drive_obs.ego_features("classic"), drive_obs.ego_features("jerk")):
+            raise ValueError(f"Unsupported Drive ego dimension {ego_dim}")
         # All pose, speed and selected-command history belongs to this one token.
-        has_priority = ego_dim in (99, 102)
-        self.ego_state_indices = list(range(9 + has_priority, 15 + has_priority)) + list(range(21 + has_priority, ego_dim))
-        self.goal_indices = [16, 17, 20, 21] if has_priority else [15, 16, 19, 20]
-        self.next_goal_indices = [18, 19, 20, 21] if has_priority else [17, 18, 19, 20]
-        self.reward_pref_indices = [0, 1, *range(3, 10), 2] if has_priority else list(range(9))
+        self.ego_state_indices = list(range(10, 16)) + list(range(22, ego_dim))
+        self.goal_indices = [16, 17, 20, 21]
+        self.next_goal_indices = [18, 19, 20, 21]
+        self.reward_pref_indices = [0, 1, *range(3, 10), 2]
         self.map_proj = torch.nn.Sequential(
             torch.nn.Linear(14, hidden_dim),
             torch.nn.ReLU()

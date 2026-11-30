@@ -1372,7 +1372,7 @@ def generate_map():
         ent.safety_reward_coefficient = random.uniform(0, 1.0)
         ent.offroad_reward_coefficient = random.uniform(0, 1.0)
         ent.stop_line_reward_coefficient = random.uniform(0, 1.0)
-        ent.priority_violation_reward_coefficient = random.uniform(0.2, 1.0)
+        ent.priority_violation_reward_coefficient = random.uniform(0.2, 0.5)
         ent.speed_limit_coefficient = random.uniform(0, 2e-3)
         ent.lane_center_bias = random.uniform(-0.3, 0.3)
         ent.goal_radius = random.uniform(0.5, 3)

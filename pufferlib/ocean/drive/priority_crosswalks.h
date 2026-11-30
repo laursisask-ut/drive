@@ -54,14 +54,22 @@ static void crosswalk_check_waiting_entries(Drive* env) {
         if (!(speed > CROSSWALK_WAITING_SPEED_LIMIT)) continue;
         float penalty_scale = fminf(1.0f, (speed - CROSSWALK_WAITING_SPEED_LIMIT) /
             (CROSSWALK_WAITING_FULL_PENALTY_SPEED - CROSSWALK_WAITING_SPEED_LIMIT));
-        float xmin = fminf(car->prev_x, car->x), xmax = fmaxf(car->prev_x, car->x);
+        // Use the heading at each end of the step so steering moves the front bumper too.
+        int prev = (car->ego_history_head + EGO_HISTORY_CAPACITY - 1) % EGO_HISTORY_CAPACITY;
+        const float* prev_pose = car->ego_history[prev];
+        float half_length = .5f * car->length;
+        float prev_front_x = car->prev_x + half_length * prev_pose[2];
+        float prev_front_y = car->prev_y + half_length * prev_pose[3];
+        float front_x = car->x + half_length * car->heading_x;
+        float front_y = car->y + half_length * car->heading_y;
+        float xmin = fminf(prev_front_x, front_x), xmax = fmaxf(prev_front_x, front_x);
         for (int i = crosswalk_first_candidate(tracker, xmin); i < tracker->crosswalk_count; i++) {
             const PriorityCrosswalk* area = &tracker->crosswalks[i];
             if (area->shape.xmin > xmax) break;
             if (!area->has_waiting_expert) continue;
             double start = 0, enter, leave;
-            while (crosswalk_clip(&area->shape, car->prev_x, car->prev_y, car->x, car->y, start, &enter, &leave)) {
-                if (enter > 0 && leave > enter && (start > 0 || !priority_inside(&area->shape, car->prev_x, car->prev_y)))
+            while (crosswalk_clip(&area->shape, prev_front_x, prev_front_y, front_x, front_y, start, &enter, &leave)) {
+                if (enter > 0 && leave > enter && (start > 0 || !priority_inside(&area->shape, prev_front_x, prev_front_y)))
                     priority_apply_penalty(env, actor, slot, penalty_scale);
                 if (leave >= 1) break;
                 start = nextafter(leave, INFINITY);

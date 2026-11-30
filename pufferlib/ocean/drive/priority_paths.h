@@ -71,7 +71,7 @@ static int priority_trace_segment(const Drive* env, const PriorityShape* shape, 
         if (!priority_gate_precedes(entrant->role, entrant->gate, role, gate)) return 0;
     }
     branch->inside = 1;
-    if (shape->crosswalk) branch->remaining = INFINITY;
+    if (shape->crosswalk || path->through_junction) branch->remaining = INFINITY;
     double last = fmin(1, fmin(leave, start + branch->remaining / length));
     if (path->count == path->capacity)
         path->spans = priority_grow(path->spans, &path->capacity, sizeof(*path->spans));
