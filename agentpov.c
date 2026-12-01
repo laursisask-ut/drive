@@ -2,7 +2,7 @@
 // gcc agentpov.c -O3 -Iraylib-5.5_linux_amd64/include ./raylib-5.5_linux_amd64/lib/libraylib.a -lm -llz4 -o agentpov
 
 // Run:
-// xvfb-run -s "-screen 0 1280x720x24" ./agentpov experiments/../agent_00.bin
+// xvfb-run -s "-screen 0 1280x720x24" ./agentpov tmp/agent_00.bin
 // Set SHOW_SPEED_LIMIT=1 to label lanes with speed limits other than 50 km/h.
 
 #include <stdlib.h>
@@ -59,8 +59,12 @@ static Color traffic_light_color_from_obs(float value) {
     return GREEN;
 }
 
+static float speed_kmh(float normalized_speed) {
+    return normalized_speed * MAX_SPEED_MPS * 3.6f;
+}
+
 static void draw_lane_speed_limit(float normalized_limit, float x, float y, float zoom) {
-    long limit_kmh = lroundf(normalized_limit * MAX_SPEED_MPS * 3.6f);
+    long limit_kmh = lroundf(speed_kmh(normalized_limit));
     if (limit_kmh <= 0 || limit_kmh == 50) return;
 
     // Undo the POV's horizontal flip and zoom at the lane midpoint for legible text.
@@ -186,6 +190,15 @@ int main(int argc, char *argv[]) {
         fclose(file);
         return 1;
     }
+    const int other_agent_count = 63;
+    const int road_segment_count = 200;
+    const int ego_dim = max_obs - other_agent_count * 7 - road_segment_count * 7;
+    // Jerk appends three fields to the 100-field classic ego state.
+    if (ego_dim != 100 && ego_dim != 103) {
+        fprintf(stderr, "unsupported replay layout: ego_dim=%d\n", ego_dim);
+        fclose(file);
+        return 1;
+    }
     fprintf(stderr, "max obs: %d, exported steps: %d\n", max_obs, exported_steps);
 
     size_t total_obs = (size_t)exported_steps * (size_t)max_obs;
@@ -254,7 +267,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (reward_component_count != 8 && reward_component_count != DISPLAY_REWARD_COMPONENT_COUNT) {
+    if (reward_component_count != DISPLAY_REWARD_COMPONENT_COUNT) {
         fprintf(stderr, "unexpected reward_component_count=%d\n", reward_component_count);
         fclose(file);
         free(obs_buf);
@@ -374,7 +387,15 @@ int main(int argc, char *argv[]) {
     }
 
     int priority_index;
-    int priority_after_safety = fread(&priority_index, sizeof(int), 1, file) == 1 && priority_index == 2;
+    if (fread(&priority_index, sizeof(priority_index), 1, file) != 1 || priority_index != 2) {
+        fprintf(stderr, "invalid replay priority observation index\n");
+        fclose(file);
+        free(obs_buf);
+        free(reward_values);
+        free(reward_cumulative);
+        free(action_values);
+        return 1;
+    }
     fclose(file);
 
     for (int t = 0; t < exported_steps; t++) {
@@ -388,21 +409,6 @@ int main(int argc, char *argv[]) {
     }
 
     float (*obs)[max_obs] = (float (*)[max_obs]) obs_buf;
-    const int other_agent_count = 63;
-    const int road_segment_count = 200;
-    int ego_dim = max_obs - other_agent_count * 7 - road_segment_count * 7;
-    // The priority marker distinguishes new classic (100) from legacy jerk (100).
-    bool has_lane_speed_limit = priority_after_safety && (ego_dim == 100 || ego_dim == 103);
-    int ego_state_shift = priority_after_safety ? 2 : (ego_dim != 97 && ego_dim != 100);
-    int history_start = 22 + ego_state_shift + has_lane_speed_limit;
-    if (ego_dim < 97 || ego_dim > 103 || (ego_dim == 103 && !priority_after_safety)) {
-        fprintf(stderr, "invalid replay layout: max_obs=%d inferred ego_dim=%d\n", max_obs, ego_dim);
-        free(obs_buf);
-        free(reward_values);
-        free(reward_cumulative);
-        free(action_values);
-        return 1;
-    }
 
     int pipefd[2];
     if (pipe(pipefd)) {
@@ -470,19 +476,21 @@ int main(int argc, char *argv[]) {
         rlDisableBackfaceCulling();
         rlPushMatrix();
         rlScalef(-1, 1, 1);
-        float goal_x = obs[t][14 + ego_state_shift] / 0.005f;
-        float goal_y = obs[t][15 + ego_state_shift] / 0.005f;
-        float speed = obs[t][8 + ego_state_shift] * MAX_SPEED_MPS;
-        float steering_angle_degrees = obs[t][9 + ego_state_shift] * 0.667f * 180.0f / PI;
-        float width = obs[t][11 + ego_state_shift] * 15.0f;
-        float length = obs[t][12 + ego_state_shift] * 30.0f;
-        float lane_heading_angle_diff = obs[t][20 + ego_state_shift];
-        float lane_lateral_offset = obs[t][21 + ego_state_shift] * 4.0f;
-        float next_goal_x = obs[t][16 + ego_state_shift] / 0.005f;
-        float next_goal_y = obs[t][17 + ego_state_shift] / 0.005f;
-        float goal_radius = obs[t][13 + ego_state_shift] * 3.0f;
         float collision_reward_coefficient = obs[t][0];
-        int remaining_goals = (int)(obs[t][18 + ego_state_shift] + obs[t][19 + ego_state_shift]);
+        float current_speed_kmh = speed_kmh(obs[t][10]);
+        float steering_angle_degrees = obs[t][11] * 0.667f * 180.0f / PI;
+        float max_speed_kmh = speed_kmh(obs[t][12]);
+        float width = obs[t][13] * 15.0f;
+        float length = obs[t][14] * 30.0f;
+        float goal_radius = obs[t][15] * 3.0f;
+        float goal_x = obs[t][16] / 0.005f;
+        float goal_y = obs[t][17] / 0.005f;
+        float next_goal_x = obs[t][18] / 0.005f;
+        float next_goal_y = obs[t][19] / 0.005f;
+        int remaining_goals = (int)(obs[t][20] + obs[t][21]);
+        float lane_heading_angle_diff = obs[t][22];
+        float lane_lateral_offset = obs[t][23] * 4.0f;
+        float road_speed_limit_kmh = speed_kmh(obs[t][24]);
 
         // Draw roads beneath the history trail and vehicle outlines.
         int valid_road_points = 0;
@@ -532,8 +540,8 @@ int main(int argc, char *argv[]) {
         Vector2 previous = {0.0f, 0.0f};
         for (int k = 0; k < 10; k++) {
             Vector2 position = {
-                obs[t][history_start + 2*k] / 0.02f,
-                obs[t][history_start + 2*k + 1] / 0.02f,
+                obs[t][25 + 2*k] / 0.02f,
+                obs[t][26 + 2*k] / 0.02f,
             };
             DrawLineEx(previous, position, 2.0f * line_thickness, GOLD);
             previous = position;
@@ -580,36 +588,34 @@ int main(int argc, char *argv[]) {
 
         DrawText(TextFormat("Lane angle diff: %04.1f degrees", lane_heading_angle_diff / PI * 180.0f), 10, 10, 18, WHITE);
         DrawText(TextFormat("Lane lateral offset: %04.2f m", lane_lateral_offset), 10, 33, 18, WHITE);
-        DrawText(TextFormat("Speed: %04.2f km/h", speed * 3.6), 10, 56, 18, WHITE);
-        DrawText(TextFormat("Steering angle: %+05.1f deg", steering_angle_degrees), 10, 79, 18, WHITE);
-        int acceleration_index = -1;
-        int steering_index = -1;
-        if (action_values != NULL) {
-            acceleration_index = action_values[t * action_component_count];
-            steering_index = action_values[t * action_component_count + 1];
-        }
+        DrawText(TextFormat("Speed: %04.2f km/h", current_speed_kmh), 10, 56, 18, WHITE);
+        DrawText(TextFormat("Vehicle max speed: %.1f km/h", max_speed_kmh), 10, 79, 18, WHITE);
+        DrawText(TextFormat("Road speed limit: %ld km/h", lroundf(road_speed_limit_kmh)), 10, 102, 18, WHITE);
+        DrawText(TextFormat("Steering angle: %+05.1f deg", steering_angle_degrees), 10, 125, 18, WHITE);
+        int acceleration_index = action_values[t * action_component_count];
+        int steering_index = action_values[t * action_component_count + 1];
 
         if (steering_index >= 0 && steering_index < (int)(sizeof(DISPLAY_STEERING_VALUES) / sizeof(DISPLAY_STEERING_VALUES[0]))) {
             float steering_degrees = DISPLAY_STEERING_VALUES[steering_index] * 180.0f / PI;
-            DrawText(TextFormat("Steering action: %+05.1f deg", steering_degrees), 10, 102, 18, WHITE);
+            DrawText(TextFormat("Steering action: %+05.1f deg", steering_degrees), 10, 148, 18, WHITE);
         } else {
-            DrawText("Steering action: N/A", 10, 102, 18, WHITE);
+            DrawText("Steering action: N/A", 10, 148, 18, WHITE);
         }
 
         if (acceleration_index >= 0 && acceleration_index < (int)(sizeof(DISPLAY_ACCELERATION_VALUES) / sizeof(DISPLAY_ACCELERATION_VALUES[0]))) {
             float acceleration_ms = DISPLAY_ACCELERATION_VALUES[acceleration_index];
-            DrawText(TextFormat("Acceleration action: %+0.2f m/s^2", acceleration_ms), 10, 125, 18, WHITE);
+            DrawText(TextFormat("Acceleration action: %+0.2f m/s^2", acceleration_ms), 10, 171, 18, WHITE);
         } else {
-            DrawText("Acceleration action: N/A", 10, 125, 18, WHITE);
+            DrawText("Acceleration action: N/A", 10, 171, 18, WHITE);
         }
 
         if (remaining_goals >= 2) {
-            DrawText("Goals remaining: 2+", 10, 148, 18, WHITE);
+            DrawText("Goals remaining: 2+", 10, 194, 18, WHITE);
         } else {
-            DrawText(TextFormat("Goals remaining: %d", remaining_goals), 10, 148, 18, WHITE);
+            DrawText(TextFormat("Goals remaining: %d", remaining_goals), 10, 194, 18, WHITE);
         }
 
-        DrawText(TextFormat("Road points: %d", valid_road_points), 10, 171, 18, WHITE);
+        DrawText(TextFormat("Road points: %d", valid_road_points), 10, 217, 18, WHITE);
 
         const int table_x = 420;
         const int table_y = 8;
