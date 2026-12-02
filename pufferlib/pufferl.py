@@ -557,7 +557,22 @@ class PuffeRL:
         anneal_beta = b0 + (1 - b0) * a * self.epoch / self.total_epochs
         self.ratio[:] = 1
 
-        for mb in range(self.total_minibatches):
+        num_minibatches = self.total_minibatches
+        if not config["use_rnn"]:
+            # The advantage kernel skips boundary observations and needs a next row.
+            invalid_rows = torch.logical_or(self.terminals, self.truncations)
+            invalid_rows[:, -1] = True
+            invalid_rows = invalid_rows.flatten()
+            valid_count = invalid_rows.numel() - invalid_rows.count_nonzero()
+            min_valid_count = valid_count
+            if torch.distributed.is_initialized():
+                min_valid_count = valid_count.clone()
+                torch.distributed.all_reduce(min_valid_count, op=torch.distributed.ReduceOp.MIN)
+            sample_size = min(self.minibatch_size, min_valid_count.item())
+            if sample_size == 0:
+                num_minibatches = 0
+
+        for mb in range(num_minibatches):
             profile("train_misc", epoch, nest=True)
 
             shape = self.values.shape
@@ -594,9 +609,10 @@ class PuffeRL:
                 flat_count = self.values.numel()
                 adv = advantages.abs().reshape(-1)
                 prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
-                prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
-                idx = pufferlib.pytorch.sample_priority_indices(prio_probs, self.minibatch_size)
-                mb_prio = (flat_count * prio_probs[idx]) ** -anneal_beta
+                prio_weights.add_(1e-6).masked_fill_(invalid_rows, 0)
+                idx = pufferlib.pytorch.sample_priority_indices(prio_weights, sample_size)
+                sampled_probs = prio_weights[idx] / prio_weights.sum()
+                mb_prio = (valid_count * sampled_probs) ** -anneal_beta
                 mb_obs = self.observations.reshape(flat_count, *self.observations.shape[2:])[idx]
                 mb_actions = self.actions.reshape(flat_count, *self.actions.shape[2:])[idx]
                 mb_logprobs = self.logprobs.reshape(flat_count)[idx]
@@ -642,7 +658,7 @@ class PuffeRL:
                 clipfrac = ((ratio - 1.0).abs() > config["clip_coef"]).float().mean()
 
             adv = mb_advantages
-            adv = mb_prio * (adv - adv.mean()) / (adv.std() + 1e-8)
+            adv = mb_prio * (adv - adv.mean()) / (adv.std(unbiased=adv.numel() > 1) + 1e-8)
 
             # Losses
             pg_loss1 = -adv * ratio
@@ -733,11 +749,12 @@ class PuffeRL:
         if config["anneal_lr"] and grad_norm_steps > 0:
             self.scheduler.step()
 
-        y_pred = self.values.flatten()
-        y_true = advantages.flatten() + self.values.flatten()
-        var_y = y_true.var()
-        explained_var = torch.nan if var_y == 0 else 1 - (y_true - y_pred).var() / var_y
-        losses["explained_variance"] = explained_var.item()
+        if num_minibatches:
+            y_pred = self.values.flatten()
+            y_true = advantages.flatten() + y_pred
+            var_y = y_true.var()
+            explained_var = torch.nan if var_y == 0 else 1 - (y_true - y_pred).var() / var_y
+            losses["explained_variance"] = float(explained_var)
 
         profile.end()
         logs = None

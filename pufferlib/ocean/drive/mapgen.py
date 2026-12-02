@@ -200,12 +200,12 @@ PARKED_BORDER_DEVIATION = 0.10  # Maximum bend across a full parking position.
 VEHICLE_PROFILES = [
     (0.30, 65, (1.90, 4.82, 1.46)),  # sedans
     (0.20, 45, (2.50, 5.00, 1.69)),  # Lexus 450h
-    (0.12, 60, (2.00, 5.02, 1.78)),  # SUVs
+    (0.20, 60, (2.00, 5.02, 1.78)),  # SUVs
     (0.05, 55, (2.03, 5.88, 1.97)),  # pickup trucks
     (0.07, 60, (1.95, 5.40, 1.97)),  # vans
-    (0.07, 45, (2.55, 10.00, 2.30)), # buses
+    (0.06, 45, (2.55, 10.00, 2.30)), # buses
     (0.03, 55, (2.55, 8.00, 3.60)),  # trucks
-    (0.10, 20, (0.60, 1.80, 1.10)),  # bicycles
+    (0.03, 20, (0.60, 1.80, 1.10)),  # bicycles
     (0.03, 80, (0.80, 2.20, 1.25)),  # motorcycles
     (0.03, 20, (2.30, 6.40, 3.00)),  # street maintenance vehicle
 ]
@@ -1208,9 +1208,10 @@ def generate_map():
     # Initialize shared geometry before allocating this episode's actors.
     shared_num_roads, shared_roads_address, shared_road_map = get_shared_static_road_map()
     num_agents = agents_per_generated_map
-    num_stationary_objects = stationary_objects_per_generated_map
     num_walking_pedestrians = pedestrians_per_generated_map
-    num_obstacles = obstacles_per_generated_map
+    include_static_objects = random.random() < 0.5
+    num_stationary_objects = stationary_objects_per_generated_map if include_static_objects else 0
+    num_obstacles = obstacles_per_generated_map if include_static_objects else 0
     if num_agents + num_stationary_objects + num_walking_pedestrians + num_obstacles > MAX_GENERATED_ACTORS:
         raise ValueError(f"Generated population exceeds native limit of {MAX_GENERATED_ACTORS} actors")
 
@@ -1218,7 +1219,8 @@ def generate_map():
         raise RuntimeError(f"Requested {num_agents} vehicles, but the map has only {len(map_spawn_positions)} valid spawn positions")
     # Moving vehicles and parked vehicles have independent lane/border pools.
     spawn_position_queue = random.sample(map_spawn_positions, len(map_spawn_positions))
-    parked_position_queue = random.sample(map_parked_spawn_positions, len(map_parked_spawn_positions))
+    parked_positions = map_parked_spawn_positions if num_stationary_objects else ()
+    parked_position_queue = random.sample(parked_positions, len(parked_positions))
 
     vehicle_samples = random.choices(VEHICLE_PROFILES, weights=vehicle_weights, k=num_agents)
     vehicle_dimensions = [sample_dimensions(sample[2], 0.1) for sample in vehicle_samples]
@@ -1366,7 +1368,7 @@ def generate_map():
         ent.multi_goal_position_z = alloc_float_array([0 for _pos in goal_positions[i]]) # TODO: Height dimension
         ent.max_speed = max_speed * (1 + random.uniform(-0.1, 0.1)) / 3.6
         ent.lane_center_reward_coefficient = random.uniform(5e-5, 5e-4) if random.uniform(0, 1) < 0.5 else random.uniform(5e-4, 5e-3)
-        ent.comfort_reward_coefficient = random.uniform(0, 0.01)
+        ent.comfort_reward_coefficient = random.uniform(1e-4, 1e-3) if random.uniform(0, 1) < 0.5 else random.uniform(1e-3, 1e-2)
         ent.lane_align_reward_coefficient = random.uniform(5e-5, 5e-3) if random.uniform(0, 1) < 0.5 else random.uniform(5e-3, 5e-2)
         ent.collision_reward_coefficient = random.uniform(0.2, 1.0)
         ent.safety_reward_coefficient = random.uniform(0, 1.0)
@@ -1377,7 +1379,7 @@ def generate_map():
         ent.lane_center_bias = random.uniform(-0.3, 0.3)
         ent.goal_radius = random.uniform(0.5, 3)
         ent.object_detection_distance = random.uniform(40, 60)
-        ent.observation_errors_enabled = random.random() < 0.5
+        ent.observation_errors_enabled = random.random() < 0.25
         ent.hide_other_vehicles_fraction = random.uniform(0.01, 0.04)
         ent.friction_coefficient = random.uniform(0.7, 1.3)
         ent.acceleration_gain = random.uniform(0.9, 1.1)

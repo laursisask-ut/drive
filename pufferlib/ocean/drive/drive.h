@@ -2297,8 +2297,15 @@ static inline int vehicle_boxes_overlap(const TTCPose* a, float a_length, float 
 }
 
 typedef struct ActorObservationGrid ActorObservationGrid;
+typedef struct {
+    int count;  // -1 until this agent's partners have been selected.
+    int indices[MAX_VISIBLE_AGENTS - 1];
+} ActorObservationPartners;
+
 static int nearby_actor_indices(const Drive* env, const ActorObservationGrid* grid,
                                 const Entity* ego, float radius, int* indices);
+static const ActorObservationPartners* visible_observation_actors(Drive* env, ActorObservationGrid* grid, int agent_slot);
+static int observation_actor_is_hidden(const Entity* ego, int other_idx, int timestep);
 
 #include "priority_reward.h"
 
@@ -3609,11 +3616,6 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
 #define ACTOR_OBSERVATION_WORDS ((MAX_AGENTS + 63) / 64)
 
 typedef struct {
-    int count;  // -1 until this agent's visible partners have been selected.
-    int indices[MAX_VISIBLE_AGENTS - 1];
-} ActorObservationPartners;
-
-typedef struct {
     float x, y, heading_x, heading_y, width, length, speed, travel_speed;
     int type;
 } ObservedActor;
@@ -3820,7 +3822,7 @@ static void sample_hidden_actor(Drive* env, Entity* ego, int other_idx) {
 }
 
 // Cache the first 63 candidates and sample hiding once for this frame.
-// Observation writing and both reward checks consult the same hidden slots.
+// Observation writing and reward checks consult the same hidden slots.
 static const ActorObservationPartners* visible_observation_actors(
         Drive* env, ActorObservationGrid* grid, int agent_slot) {
     ActorObservationPartners* partners = &grid->partners[agent_slot];

@@ -26,12 +26,13 @@ static void priority_free_path_search(PriorityPathSearch* search) {
     free(search->lanes);
 }
 
-static int priority_spans_intersect(const PrioritySpan* a, const PrioritySpan* b) {
+static int priority_spans_intersect(const PrioritySpan* a, const PrioritySpan* b, double* first_on_a) {
     double rx = b->x - a->x, ry = b->y - a->y;
     double det = a->dx * b->dy - a->dy * b->dx;
     double u = rx * a->dy - ry * a->dx;
     if (det != 0) {
         double at = (rx * b->dy - ry * b->dx) / det, bt = u / det;
+        if (first_on_a) *first_on_a = at;
         return at >= a->first && at <= a->last && bt >= b->first && bt <= b->last;
     }
     if (u != 0) return 0;
@@ -40,12 +41,12 @@ static int priority_spans_intersect(const PrioritySpan* a, const PrioritySpan* b
     double offset = use_x ? rx / a->dx : ry / a->dy;
     double scale = use_x ? b->dx / a->dx : b->dy / a->dy;
     double first = offset + scale * b->first, last = offset + scale * b->last;
+    if (first_on_a) *first_on_a = fmax(a->first, fmin(first, last));
     return fmax(first, last) >= a->first && fmin(first, last) <= a->last;
 }
 
 // Spend the distance budget along the approach, lane segments and gaps between
-// lanes. Each fork inherits its own remaining distance. Crosswalks retain their
-// separate rule of tracing to the first exit after a reachable entry.
+// lanes. Each fork inherits its own remaining distance.
 static int priority_trace_segment(const Drive* env, const PriorityShape* shape, PriorityPath* path,
                                   const PriorityVisit* entrant, PriorityPathLane* branch,
                                   double x, double y, double end_x, double end_y, double start) {
@@ -59,11 +60,11 @@ static int priority_trace_segment(const Drive* env, const PriorityShape* shape, 
     double first = fmax(start, enter);
     double to_entry = (first - start) * length;
     if (to_entry > branch->remaining) return 0;
+    double remaining = branch->remaining - to_entry;
     if (!branch->inside && entrant) {
         int gate = priority_gate_at(shape, x + first*dx, y + first*dy, dx/length, dy/length, 0);
         if (gate < 0) return 0;
         int role = priority_role(env, gate);
-        double remaining = branch->remaining - to_entry;
         if (remaining > path->remaining_at_entry || (remaining == path->remaining_at_entry && role != PRIORITY_MAIN)) {
             path->entry_gate = gate;
             path->remaining_at_entry = remaining;
@@ -71,11 +72,11 @@ static int priority_trace_segment(const Drive* env, const PriorityShape* shape, 
         if (!priority_gate_precedes(entrant->role, entrant->gate, role, gate)) return 0;
     }
     branch->inside = 1;
-    if (shape->crosswalk || path->through_junction) branch->remaining = INFINITY;
+    if (path->through_junction) branch->remaining = INFINITY;
     double last = fmin(1, fmin(leave, start + branch->remaining / length));
     if (path->count == path->capacity)
         path->spans = priority_grow(path->spans, &path->capacity, sizeof(*path->spans));
-    path->spans[path->count++] = (PrioritySpan){x, y, dx, dy, first, last, leave <= last};
+    path->spans[path->count++] = (PrioritySpan){x, y, dx, dy, first, last, leave <= last, remaining};
     branch->remaining -= (1 - start) * length;
     return leave >= 1 && branch->remaining >= 0;
 }
@@ -117,7 +118,7 @@ static void priority_trace_start(const Drive* env, const PriorityShape* shape, c
     float x = lane->traj_x[segment] + fraction * (lane->traj_x[segment+1] - lane->traj_x[segment]);
     float y = lane->traj_y[segment] + fraction * (lane->traj_y[segment+1] - lane->traj_y[segment]);
     int inside = !entrant && priority_inside(shape, x, y);
-    PriorityPathLane branch = {.road=road, .inside=inside, .remaining=inside && shape->crosswalk ? INFINITY : reach};
+    PriorityPathLane branch = {.road=road, .inside=inside, .remaining=reach};
     priority_trace_lane(env, shape, entrant, search, branch, segment, fraction);
 }
 

@@ -101,6 +101,26 @@ static int crosswalk_clip(const PriorityShape* shape, double x, double y, double
     }
 }
 
+// Keep a charged visit until the entire car clears the padded crossing.
+static int crosswalk_touches_car(const PriorityShape* shape, const Entity* car) {
+    if (crosswalk_contains(shape, car->x, car->y, CROSSWALK_PADDING)) return 1;
+    double hx = car->heading_x, hy = car->heading_y;
+    double half_length = .5 * car->length, half_width = .5 * car->width;
+    double dx = shape->crosswalk[0].x - car->x, dy = shape->crosswalk[0].y - car->y;
+    if (fabs(dx*hx + dy*hy) <= half_length && fabs(dy*hx - dx*hy) <= half_width) return 1;
+    double x[4], y[4];
+    for (int i = 0; i < 4; i++) {
+        double along = offsets[i][0] * half_length, across = offsets[i][1] * half_width;
+        x[i] = car->x + hx*along - hy*across;
+        y[i] = car->y + hy*along + hx*across;
+    }
+    for (int i = 0, prev = 3; i < 4; prev = i++) {
+        double enter, leave;
+        if (crosswalk_clip(shape, x[prev], y[prev], x[i], y[i], 0, &enter, &leave)) return 1;
+    }
+    return 0;
+}
+
 // Lanelet exporters emit left then right boundaries. Some binary exports split
 // each boundary into consecutive two-point records with a shared endpoint.
 static int crosswalk_read_boundary(const Drive* env, int road, PriorityPoint** points, int* count, int* capacity) {

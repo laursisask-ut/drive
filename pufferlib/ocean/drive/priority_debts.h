@@ -27,7 +27,7 @@ static int priority_routes_conflict(const PriorityPath* a, const PriorityPath* b
     if (!a || !b) return 0;
     for (int i = 0; i < a->count; i++)
         for (int j = 0; j < b->count; j++)
-            if (priority_spans_intersect(&a->spans[i], &b->spans[j]) ||
+            if (priority_spans_intersect(&a->spans[i], &b->spans[j], NULL) ||
                 priority_shared_exit(&a->spans[i], &b->spans[j], half_widths)) return 1;
     return 0;
 }
@@ -126,8 +126,10 @@ static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt) {
         }
     }
     if (isinf(ego->exited)) return 1;
-    priority_apply_penalty(env, ego->actor, ego->slot, 1.0f);
-    ego->penalized = 1;
+    if (!priority_before_stop_line(env, ego, car)) {
+        priority_apply_penalty(env, ego->actor, ego->slot, 1.0f);
+        ego->penalized = 1;
+    }
     return 0;
 }
 

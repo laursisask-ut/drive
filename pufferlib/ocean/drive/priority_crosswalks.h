@@ -1,12 +1,11 @@
 #ifndef DRIVE_PRIORITY_CROSSWALKS_H
 #define DRIVE_PRIORITY_CROSSWALKS_H
 
-#define CROSSWALK_LOOKAHEAD_SECONDS 10.0f
+#define CROSSWALK_SIDE_CLEARANCE 0.5
 #define CROSSWALK_WAITING_SPEED_LIMIT (5.0f / 3.6f) // m/s
 #define CROSSWALK_WAITING_FULL_PENALTY_SPEED (30.0f / 3.6f) // m/s
 
-// Crosswalks are sorted by xmin. Bound both replay and vehicle searches to
-// their local part of the map, even when thousands of actors share a scenario.
+// Crosswalks are sorted by xmin. Start with the first potentially overlapping crossing.
 static int crosswalk_first_candidate(const PriorityTracker* tracker, double xmin) {
     int lo = 0, hi = tracker->crosswalk_count;
     double left = xmin - tracker->max_crosswalk_width;
@@ -78,152 +77,141 @@ static void crosswalk_check_waiting_entries(Drive* env) {
     }
 }
 
-static void crosswalk_index_visit(PriorityCrosswalk* area, int actor, const Entity* replay, int begin, int end) {
-    for (int t = begin; t < end; t++) {
-        double start = 0, enter, leave;
-        while (crosswalk_clip(&area->shape, replay->traj_x[t], replay->traj_y[t],
-                              replay->traj_x[t+1], replay->traj_y[t+1], start, &enter, &leave)) {
-            double entry = t + fmax(0, enter), exit_at = t + fmin(1, leave);
-            if (exit_at > entry) {
-                CrosswalkReplayVisit* visit = area->count ? &area->visits[area->count-1] : NULL;
-                if (!visit || visit->actor != actor || visit->exit != entry) {
-                    if (area->count == area->capacity)
-                        area->visits = priority_grow(area->visits, &area->capacity, sizeof(*area->visits));
-                    visit = &area->visits[area->count++];
-                    *visit = (CrosswalkReplayVisit){.actor=actor, .valid_from=begin, .entry=entry};
-                }
-                visit->exit = exit_at;
-                visit->leaves = leave <= 1;
+// Generated maps encode pedestrians and scooter riders as vehicle-type
+// experts. Their dimensions come from the two pedestrian profiles in mapgen.py.
+static int crosswalk_is_pedestrian(const Entity* actor) {
+    if (actor->type == PEDESTRIAN) return 1;
+    if (actor->type != VEHICLE || !actor->mark_as_expert) return 0;
+    return (actor->width >= .36f && actor->width <= .6f && actor->length >= .2f && actor->length <= .6f &&
+            actor->height >= 1.4f && actor->height <= 2.2f) ||
+           (actor->width >= .5f && actor->width <= .7f && actor->length >= 1.2f && actor->length <= 1.6f &&
+            actor->height >= 1.7f && actor->height <= 2.3f);
+}
+
+static void crosswalk_init_pedestrians(const Drive* env, PriorityTracker* tracker) {
+    for (int i = 0; i < env->active_agent_count + env->expert_static_car_count; i++) {
+        int id = i < env->active_agent_count ? env->active_agent_indices[i] :
+            env->expert_static_car_indices[i - env->active_agent_count];
+        const Entity* ped = &env->entities[id];
+        if (!crosswalk_is_pedestrian(ped)) continue;
+        double reach = 0;
+        if (!ped->active_agent) {
+            if (!ped->traj_x || !ped->traj_y) continue;
+            // Bound travel even if the replay accelerates or turns during the forecast.
+            double max_step2 = 0;
+            for (int t = 1; t < ped->array_size; t++) {
+                if (!priority_valid_replay_sample(ped, t-1) || !priority_valid_replay_sample(ped, t)) continue;
+                double dx = ped->traj_x[t] - ped->traj_x[t-1], dy = ped->traj_y[t] - ped->traj_y[t-1];
+                max_step2 = fmax(max_step2, dx*dx + dy*dy);
             }
-            if (leave >= 1) break;
-            start = nextafter(leave, INFINITY);
+            if (!max_step2) continue;
+            reach = sqrt(max_step2) * PRIORITY_LOOKAHEAD_SECONDS / env->dt;
         }
-    }
-}
-
-// Replay poses are immutable across resets. Index each continuous valid visit
-// once, including its sub-tick exit. Invalid gaps never become crossing paths.
-static void crosswalk_index_replays(const Drive* env, PriorityTracker* tracker) {
-    if (!tracker->crosswalk_count) return;
-    for (int n = 0; n < env->expert_static_car_count; n++) {
-        int actor = env->expert_static_car_indices[n];
-        const Entity* replay = &env->entities[actor];
-        if (replay->active_agent || !replay->traj_x || !replay->traj_y) continue;
-        for (int begin = 0; begin < replay->array_size;) {
-            if (!priority_valid_replay_sample(replay, begin)) { begin++; continue; }
-            int end = begin;
-            float xmin = replay->traj_x[begin], xmax = xmin, ymin = replay->traj_y[begin], ymax = ymin;
-            while (end + 1 < replay->array_size && priority_valid_replay_sample(replay, end+1)) {
-                end++;
-                xmin = fminf(xmin, replay->traj_x[end]); xmax = fmaxf(xmax, replay->traj_x[end]);
-                ymin = fminf(ymin, replay->traj_y[end]); ymax = fmaxf(ymax, replay->traj_y[end]);
-            }
-            if (xmin != xmax || ymin != ymax) {
-                for (int i = crosswalk_first_candidate(tracker, xmin); i < tracker->crosswalk_count; i++) {
-                    PriorityCrosswalk* area = &tracker->crosswalks[i];
-                    if (area->shape.xmin > xmax) break;
-                    if (area->shape.xmax >= xmin && area->shape.ymin <= ymax && area->shape.ymax >= ymin)
-                        crosswalk_index_visit(area, actor, replay, begin, end);
-                }
-            }
-            begin = end+1;
+        if (!tracker->pedestrians) {
+            tracker->pedestrians = calloc(env->num_objects, sizeof(*tracker->pedestrians));
+            if (!tracker->pedestrians) abort();
         }
+        double radius = .5 * hypot(ped->length, ped->width + 2 * CROSSWALK_SIDE_CLEARANCE);
+        tracker->pedestrians[id] = (CrosswalkPedestrian){.radius=radius, .replay_reach=reach};
+        tracker->max_pedestrian_radius = fmax(tracker->max_pedestrian_radius, radius);
     }
 }
 
-static int crosswalk_path_conflict(const PriorityPath* path, const Entity* replay, double first, double last,
-                                   const CrosswalkReplayVisit* visit, float ego_width) {
-    for (int t = (int)first; t < last; t++) {
-        double x = replay->traj_x[t], y = replay->traj_y[t];
-        double dx = replay->traj_x[t+1]-x, dy = replay->traj_y[t+1]-y;
-        if (dx == 0 && dy == 0) continue;
-        PrioritySpan segment = {x, y, dx, dy, fmax(0, first-t), fmin(1, last-t),
-                                visit->leaves && last == visit->exit && t+1 >= last};
-        for (int i = 0; i < path->count; i++)
-            if (priority_spans_intersect(&path->spans[i], &segment) ||
-                priority_shared_exit(&path->spans[i], &segment, .5*(ego_width + replay->width))) return 1;
+// First contact as a fraction of this motion segment. Clip the pedestrian's
+// path to each connected part of the mapped crossing, including its 1 m buffer.
+static double crosswalk_segment_contact(const PriorityShape* shape, const Entity* car, const Entity* ped,
+        double x, double y, double ex, double ey, double limit, double radius) {
+    if (fmax(x,ex) < car->x-radius || fmin(x,ex) > car->x+radius ||
+        fmax(y,ey) < car->y-radius || fmin(y,ey) > car->y+radius || (x == ex && y == ey)) return INFINITY;
+    PrioritySpan span = {.x=x, .y=y, .dx=ex-x, .dy=ey-y};
+    double start = 0, enter, leave;
+    while (crosswalk_clip(shape, x, y, ex, ey, start, &enter, &leave)) {
+        span.first = fmax(start, enter);
+        span.last = fmin(limit, leave);
+        if (span.first > span.last) break;
+        double distance = priority_span_contact_distance(car, ped->length,
+            ped->width + 2 * CROSSWALK_SIDE_CLEARANCE, &span);
+        if (isfinite(distance)) return span.first + distance / hypot(span.dx, span.dy);
+        if (leave >= limit) break;
+        start = nextafter(leave, INFINITY);
     }
-    return 0;
+    return INFINITY;
 }
 
-static void crosswalk_refresh_debts(Drive* env) {
+static double crosswalk_contact_seconds(const Drive* env, const PriorityShape* shape, const Entity* car,
+                                        const Entity* ped, CrosswalkPedestrian forecast, double car_radius) {
+    const int now = env->timestep;
+    if (!ped->active_agent && (now >= ped->array_size || !priority_valid_replay_sample(ped, now))) return INFINITY;
+    double reach = ped->active_agent ? hypot(ped->vx, ped->vy) * PRIORITY_LOOKAHEAD_SECONDS : forecast.replay_reach;
+    double radius = car_radius + forecast.radius;
+    if (hypot(ped->x - car->x, ped->y - car->y) > reach + radius) return INFINITY;
+    TTCPose ego = {car->x, car->y, car->heading_x, car->heading_y};
+    TTCPose body = {ped->x, ped->y, ped->heading_x, ped->heading_y};
+    if (priority_inside(shape, ped->x, ped->y) && vehicle_boxes_overlap(&ego, car->length, car->width,
+            &body, ped->length, ped->width + 2 * CROSSWALK_SIDE_CLEARANCE)) return 0;
+    if (ped->active_agent) {
+        double fraction = crosswalk_segment_contact(shape, car, ped, ped->x, ped->y,
+            ped->x + ped->vx * PRIORITY_LOOKAHEAD_SECONDS, ped->y + ped->vy * PRIORITY_LOOKAHEAD_SECONDS, 1, radius);
+        return fraction * PRIORITY_LOOKAHEAD_SECONDS;
+    }
+    double until = fmin(now + PRIORITY_LOOKAHEAD_SECONDS / env->dt, ped->array_size - 1);
+    for (int t = now; t < until; t++) {
+        if (!priority_valid_replay_sample(ped, t+1)) break;
+        double at = crosswalk_segment_contact(shape, car, ped, ped->traj_x[t], ped->traj_y[t],
+            ped->traj_x[t+1], ped->traj_y[t+1], fmin(1, until-t), radius);
+        if (isfinite(at)) return (t - now + at) * env->dt;
+    }
+    return INFINITY;
+}
+
+static int crosswalk_pedestrian_is_moving(const Entity* ped) {
+    // A replay appearing after a gap has no previous position to compare.
+    if (!priority_position(ped->prev_x, ped->prev_y)) return ped->vx != 0 || ped->vy != 0;
+    return ped->x != ped->prev_x || ped->y != ped->prev_y;
+}
+
+static void crosswalk_check_corridors(Drive* env, ActorObservationGrid* grid) {
     PriorityTracker* tracker = env->priority_tracker;
-    tracker->crosswalk_debt_count = 0;
-    double now = env->timestep, until = now + CROSSWALK_LOOKAHEAD_SECONDS / env->dt;
-    PriorityPathSearch* search = &tracker->path_search;
-    PriorityPath* path = &search->path;
+    if (!tracker->pedestrians) return;
     for (int slot = 0; slot < env->active_agent_count; slot++) {
-        const Entity* car = &env->entities[env->active_agent_indices[slot]];
-        if (!priority_valid_vehicle(car)) continue;
-        double reach = hypot(car->vx, car->vy) * CROSSWALK_LOOKAHEAD_SECONDS;
-        if (!isfinite(reach)) continue;
-        // trajectory_start_lane permits up to 4 m lateral distance to a lane.
-        double radius = reach + 4;
-        int road = -1, segment = -1, projected = 0;
-        float fraction = 0;
+        int actor = env->active_agent_indices[slot];
+        const Entity* car = &env->entities[actor];
+        if (!priority_valid_vehicle(car) || tracker->pedestrians[actor].radius) continue;
+        double car_radius = .5 * hypot(car->length, car->width);
+        double radius = car_radius + tracker->max_pedestrian_radius;
         for (int i = crosswalk_first_candidate(tracker, car->x-radius); i < tracker->crosswalk_count; i++) {
-            const PriorityCrosswalk* area = &tracker->crosswalks[i];
+            PriorityCrosswalk* area = &tracker->crosswalks[i];
             const PriorityShape* shape = &area->shape;
             if (shape->xmin > car->x+radius) break;
-            if (!area->count || shape->xmax < car->x-radius || shape->ymin > car->y+radius ||
-                shape->ymax < car->y-radius) continue;
-            int traced = 0, owing_to = -1;
-            for (int j = 0; j < area->count; j++) {
-                const CrosswalkReplayVisit* visit = &area->visits[j];
-                double first = fmax(now, visit->entry), last = fmin(until, visit->exit);
-                if (visit->valid_from > now || first >= last || visit->actor == owing_to) continue;
-                if (!projected) {
-                    road = trajectory_start_lane(env, car, &segment, &fraction, env->topology_graph);
-                    projected = 1;
-                }
-                if (road < 0) break;
-                if (!traced) {
-                    priority_collect_lane_paths(env, shape, car, road, segment, fraction, reach, NULL, search);
-                    traced = 1;
-                }
-                if (!path->count) break;
-                if (!crosswalk_path_conflict(path, &env->entities[visit->actor], first, last, visit, car->width))
-                    continue;
-                // A later visit by this same expert starts a new obligation.
-                owing_to = visit->actor;
-                if (tracker->crosswalk_debt_count == tracker->crosswalk_debt_capacity)
-                    tracker->crosswalk_debts = priority_grow(tracker->crosswalk_debts, &tracker->crosswalk_debt_capacity,
-                                                             sizeof(*tracker->crosswalk_debts));
-                tracker->crosswalk_debts[tracker->crosswalk_debt_count++] =
-                    (CrosswalkDebt){slot, i, visit->actor, visit->exit};
+            if (shape->xmax < car->x-radius || shape->ymax < car->y-radius || shape->ymin > car->y+radius) continue;
+            int charged = area->charged_step && area->charged_step[slot] > 0 && area->charged_step[slot] >= env->timestep;
+            if (charged && crosswalk_touches_car(shape, car)) {
+                area->charged_step[slot] = env->timestep + 1;
+                if (!tracker->corridor_blockers) continue;
             }
+            const ActorObservationPartners* partners = visible_observation_actors(env, grid, slot);
+            float scale = 0;
+            for (int j = 0; j < partners->count; j++) {
+                int id = partners->indices[j];
+                const Entity* ped = &env->entities[id];
+                CrosswalkPedestrian forecast = tracker->pedestrians[id];
+                if (!forecast.radius || !crosswalk_pedestrian_is_moving(ped) ||
+                    observation_actor_is_hidden(car, id, env->timestep)) continue;
+                double seconds = crosswalk_contact_seconds(env, shape, car, ped, forecast, car_radius);
+                if (seconds >= PRIORITY_LOOKAHEAD_SECONDS) continue;
+                if (tracker->corridor_blockers) tracker->corridor_blockers[id] = 1;
+                scale = fmaxf(scale, priority_corridor_scale(seconds));
+                if (scale == 1 && !tracker->corridor_blockers) break;
+            }
+            if (scale <= 0) continue;
+            if (!charged) priority_apply_penalty(env, actor, slot, scale);
+            if (!area->charged_step) {
+                area->charged_step = calloc(env->active_agent_count, sizeof(*area->charged_step));
+                if (!area->charged_step) abort();
+            }
+            area->charged_step[slot] = env->timestep + 1;
         }
     }
-}
-
-static void crosswalk_check_exits(Drive* env) {
-    PriorityTracker* tracker = env->priority_tracker;
-    int kept = 0;
-    for (int i = 0; i < tracker->crosswalk_debt_count;) {
-        CrosswalkDebt debt = tracker->crosswalk_debts[i];
-        int end = i+1;
-        while (end < tracker->crosswalk_debt_count && tracker->crosswalk_debts[end].slot == debt.slot &&
-               tracker->crosswalk_debts[end].area == debt.area) end++;
-        int actor = env->active_agent_indices[debt.slot];
-        const Entity* car = &env->entities[actor];
-        if (!priority_valid_vehicle(car) || !priority_position(car->prev_x, car->prev_y)) { i = end; continue; }
-        const PriorityShape* shape = &tracker->crosswalks[debt.area].shape;
-        double enter, leave;
-        if (crosswalk_clip(shape, car->prev_x, car->prev_y, car->x, car->y, 0, &enter, &leave) &&
-            leave < 1 && leave >= 0 && leave > enter) {
-            for (; i < end; i++) {
-                if (env->timestep - 1 + leave < tracker->crosswalk_debts[i].release - 1e-7) {
-                    priority_apply_penalty(env, actor, debt.slot, 1.0f);
-                    break;
-                }
-            }
-            i = end;
-        } else for (; i < end; i++) {
-            if (tracker->crosswalk_debts[i].release > env->timestep)
-                tracker->crosswalk_debts[kept++] = tracker->crosswalk_debts[i];
-        }
-    }
-    tracker->crosswalk_debt_count = kept;
 }
 
 #endif
