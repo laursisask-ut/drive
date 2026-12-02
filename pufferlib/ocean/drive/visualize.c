@@ -125,11 +125,9 @@ static void draw_priority_crosswalks(const PriorityTracker* tracker, Camera3D ca
 static void draw_priority_rules(Drive* env, uint8_t* highlights, Camera3D camera) {
     memset(highlights, HIGHLIGHT_NONE, env->num_objects * sizeof(*highlights));
     if (!env->priority_tracker) return;
-    for (int i = 0; i < env->priority_tracker->crosswalk_debt_count; i++)
-        highlights[env->priority_tracker->crosswalk_debts[i].blocker] = HIGHLIGHT_PRIORITY_CONFLICT;
-    if (env->priority_tracker->junction_blockers)
+    if (env->priority_tracker->corridor_blockers)
         for (int actor = 0; actor < env->num_objects; actor++)
-            if (env->priority_tracker->junction_blockers[actor]) highlights[actor] = HIGHLIGHT_PRIORITY_CONFLICT;
+            if (env->priority_tracker->corridor_blockers[actor]) highlights[actor] = HIGHLIGHT_PRIORITY_CONFLICT;
     static const Color gate_colors[] = {
         [PRIORITY_YIELD] = RED,
         [PRIORITY_MAIN] = GREEN,
