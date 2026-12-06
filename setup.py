@@ -374,6 +374,17 @@ if not NO_OCEAN:
             c_ext.include_dirs.append("/usr/local/include")
             c_ext.extra_link_args.extend(["-L/usr/local/lib", "-llammps"])
 
+    # pybind11 headers are bundled with the existing build-time torch dependency.
+    c_extensions.append(Extension(
+        "pufferlib.ocean.drive._mapgen",
+        sources=["pufferlib/ocean/drive/mapgen_native.cpp"],
+        depends=["pufferlib/ocean/drive/mapgen_geometry.h", "pufferlib/ocean/drive/entity.h",
+                 "pufferlib/ocean/drive/observation.h"],
+        include_dirs=cpp_extension.include_paths(),
+        language="c++",
+        extra_compile_args=["-std=c++17", "-ffp-contract=off", "-fvisibility=hidden", *cxx_args],
+    ))
+
 # Check if CUDA compiler is available. You need cuda dev, not just runtime.
 torch_extensions = []
 if not NO_TRAIN:

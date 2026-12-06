@@ -1197,262 +1197,72 @@ def get_shared_static_road_map():
         _shared_static_road_map = (count, address, owner)
     return _shared_static_road_map
 
-MAX_GENERATED_ACTORS = 16384  # Must match MAX_AGENTS in drive.h.
+MAX_GENERATED_ACTORS = 16384  # Must match MAX_AGENTS in entity.h.
 agents_per_generated_map = int(os.getenv("AGENTS_PER_MAP", "5120"))
 stationary_objects_per_generated_map = 2048
 pedestrians_per_generated_map = 8192
 obstacles_per_generated_map = 1024
 goals_per_agent = int(os.getenv("GOALS_PER_AGENT", "8"))
 
-def generate_map():
-    # Initialize shared geometry before allocating this episode's actors.
-    shared_num_roads, shared_roads_address, shared_road_map = get_shared_static_road_map()
-    num_agents = agents_per_generated_map
-    num_walking_pedestrians = pedestrians_per_generated_map
-    include_static_objects = random.random() < 0.5
-    num_stationary_objects = stationary_objects_per_generated_map if include_static_objects else 0
-    num_obstacles = obstacles_per_generated_map if include_static_objects else 0
-    if num_agents + num_stationary_objects + num_walking_pedestrians + num_obstacles > MAX_GENERATED_ACTORS:
-        raise ValueError(f"Generated population exceeds native limit of {MAX_GENERATED_ACTORS} actors")
+_native_geometry = None
 
-    if len(map_spawn_positions) < num_agents:
-        raise RuntimeError(f"Requested {num_agents} vehicles, but the map has only {len(map_spawn_positions)} valid spawn positions")
-    # Moving vehicles and parked vehicles have independent lane/border pools.
-    spawn_position_queue = random.sample(map_spawn_positions, len(map_spawn_positions))
-    parked_positions = map_parked_spawn_positions if num_stationary_objects else ()
-    parked_position_queue = random.sample(parked_positions, len(parked_positions))
 
-    vehicle_samples = random.choices(VEHICLE_PROFILES, weights=vehicle_weights, k=num_agents)
-    vehicle_dimensions = [sample_dimensions(sample[2], 0.1) for sample in vehicle_samples]
+def get_native_geometry():
+    """Flatten the reachable, directed Lanelet2 graph once for native sampling."""
+    global _native_geometry
+    if _native_geometry is not None:
+        return _native_geometry
+    from pufferlib.ocean.drive import _mapgen
 
-    spawn_positions = []
-    goal_positions = []
-    spawn_headings = []
-    spawn_vx = []
-    spawn_vy = []
-    placed_vehicles = VehicleSpawnIndex()
-    i = 0
-    while i < num_agents and spawn_position_queue:
-        is_initially_parked = random.uniform(0, 1) < 0.05
-        position = spawn_position_queue.pop()
-        lanelet, s = position.lanelet, position.offset
-        vehicle_pose = sample_spawn_pose(
-            position, vehicle_dimensions[i], placed_vehicles, road_border_index,
-            lateral_range=(-1.5, 0.0) if is_initially_parked else (-1.5, 1.5),
-        )
-        if vehicle_pose is None:
-            continue
-        spawn_pos = BasicPoint2d(*vehicle_pose[:2])
-        heading = vehicle_pose[2] + math.pi
+    lanes = []
+    lane_indices = {}
 
-        vehicle_speed_limit = vehicle_samples[i][1] / 3.6
-        speed_limit = min(lanelet_speed_limit(lanelet), vehicle_speed_limit)
+    def lane_index(lane):
+        # Bidirectional lanelets use the same OSM id in both directions.
+        key = (lane.id, lane.inverted())
+        if key not in lane_indices:
+            lane_indices[key] = len(lanes)
+            lanes.append(lane)
+        return lane_indices[key]
 
-        if is_initially_parked:
-            initial_speed_fraction = 0
-        else:
-            initial_speed_fraction = random.uniform(0.2, 1.0)
-        initial_speed = speed_limit * initial_speed_fraction
+    spawns = [(p.pose, lane_index(p.lanelet), p.offset) for p in map_spawn_positions]
 
-        current_lanelet = lanelet
-        current_lanelet_offset = s
-        agent_goal_positions = []
+    def lane_geometry():
+        for lane in lanes:  # Newly discovered successors are visited in this loop.
+            line = to2D(lane.centerline)
+            following = [lane_index(n) for n in routing_graph.following(lane, withLaneChanges=True)]
+            yield [(p.x, p.y) for p in line], following, length(line), lanelet_speed_limit(lane)
 
-        for _ in range(goals_per_agent):
-            can_add_more_goals = True
-            # 3-9 seconds away
-            goal_distance = speed_limit * random.uniform(3, 9)
-            while True:
-                line = to2D(current_lanelet.centerline)
-                following_lanelets = routing_graph.following(current_lanelet, withLaneChanges=True)
-                path_remaining = length(line) - current_lanelet_offset
-
-                if not following_lanelets and path_remaining <= goal_distance:
-                    goal_pos = interpolatedPointAtDistance(line, current_lanelet_offset+path_remaining)
-                    can_add_more_goals = False
-                    goal_distance -= path_remaining
-                    break
-                elif not following_lanelets and path_remaining > goal_distance:
-                    goal_pos = interpolatedPointAtDistance(line, current_lanelet_offset+goal_distance)
-                    current_lanelet_offset += goal_distance
-                    goal_distance = 0
-                    break
-                elif path_remaining > goal_distance:
-                    goal_pos = interpolatedPointAtDistance(line, current_lanelet_offset+goal_distance)
-                    current_lanelet_offset += goal_distance
-                    goal_distance = 0
-                    break
-                else:
-                    goal_distance -= path_remaining
-                    current_lanelet = random.choice(following_lanelets)
-                    current_lanelet_offset = 0
-
-            agent_goal_positions.append(goal_pos)
-
-            if not can_add_more_goals:
-                break
-
-        # Every requested policy vehicle must be eligible for native control.
-        if distance(spawn_pos, agent_goal_positions[0]) < 2.1:
-            continue
-        spawn_positions.append(spawn_pos)
-        spawn_headings.append(heading)
-        spawn_vy.append(math.sin(heading)*initial_speed)
-        spawn_vx.append(math.cos(heading)*initial_speed)
-        goal_positions.append(agent_goal_positions)
-        placed_vehicles.append((vehicle_pose, vehicle_dimensions[i][:2]))
-        i += 1
-
-    if i < num_agents:
-        raise RuntimeError(f"Ran out of spawn positions after placing {i} of {num_agents} vehicles")
-
-    candidate_stationary_samples = random.choices(
-        STATIONARY_OBJECT_PROFILES,
-        weights=stationary_object_weights,
-        k=num_stationary_objects,
+    parking = ((p.pose, p.border_id, p.outward_sign, p.first_segment, p.end_segment,
+                p.border_min, p.border_max) for p in map_parked_spawn_positions)
+    _native_geometry = _mapgen.Geometry(
+        lane_geometry(), spawns, parking, zip(road_border_index.segments, road_border_index.segment_border_keys),
+        map_obstacle_positions,
+        dict(cell_size=SPAWN_GRID_CELL_SIZE, width_margin=SPAWN_SAFETY_WIDTH_MARGIN,
+             length_margin=SPAWN_SAFETY_LENGTH_MARGIN, clearance=SPAWN_BORDER_CLEARANCE,
+             parking_max_length=SPAWN_VEHICLE_LENGTH, parking_overhang=PARKED_MIN_OVERHANG,
+             parking_gap=PARKED_MAX_BORDER_GAP, obstacle_max_area=OBSTACLE_MAX_AREA,
+             pedestrians_per_route=PEDESTRIANS_PER_ROUTE),
     )
-    stationary_vehicle_dimensions = []
-    stationary_spawn_positions = []
-    stationary_spawn_headings = []
-    for sample in candidate_stationary_samples:
-        dimensions = sample_dimensions(sample[2], 0.2)
-        vehicle_pose = None
-        while parked_position_queue:
-            position = parked_position_queue.pop()
-            vehicle_pose = sample_parked_spawn_pose(position, dimensions, placed_vehicles, road_border_index)
-            if vehicle_pose is not None:
-                break
-        if vehicle_pose is None:
-            raise RuntimeError(f"Ran out of spawn positions after placing "
-                               f"{len(stationary_spawn_positions)} of {num_stationary_objects} parked vehicles")
-        spawn_pos = BasicPoint2d(*vehicle_pose[:2])
-        heading = vehicle_pose[2] + math.pi
+    return _native_geometry
 
-        stationary_vehicle_dimensions.append(dimensions)
-        stationary_spawn_positions.append(spawn_pos)
-        stationary_spawn_headings.append(heading)
-        placed_vehicles.append((vehicle_pose, dimensions[:2]))
 
-    num_stationary_objects = len(stationary_spawn_positions)
-    pedestrians = generate_pedestrians(num_walking_pedestrians, placed_vehicles)
-    obstacles = generate_obstacles(num_obstacles, placed_vehicles)
-
-    num_objects = num_agents + num_stationary_objects + num_walking_pedestrians + num_obstacles
-    assert num_objects <= MAX_GENERATED_ACTORS
-    entities = alloc_entities(num_objects)
-
-    for i in range(num_agents):
-        _, max_speed, _ = vehicle_samples[i]
-        width, vehicle_length, height = vehicle_dimensions[i]
-
-        ent = entities[i]
-        ent.type = 1
-        ent.array_size = 1
-        ent.traj_valid = alloc_int_array([1])
-        ent.traj_x = alloc_float_array([-spawn_positions[i].x])
-        ent.traj_y = alloc_float_array([-spawn_positions[i].y])
-        ent.traj_z = alloc_float_array([0]) # TODO: Height dimension
-        ent.traj_heading = alloc_float_array([spawn_headings[i]])
-        ent.traj_vx = alloc_float_array([spawn_vx[i]])
-        ent.traj_vy = alloc_float_array([spawn_vy[i]])
-        ent.traj_vz = alloc_float_array([0])
-        ent.width = width
-        ent.length = vehicle_length
-        ent.height = height
-        ent.goal_position_x = -goal_positions[i][0].x
-        ent.goal_position_y = -goal_positions[i][0].y
-        ent.goal_position_z = 0 # TODO: Height dimension
-        ent.multi_goal_count = len(goal_positions[i])
-        ent.multi_goal_position_x = alloc_float_array([-pos.x for pos in goal_positions[i]])
-        ent.multi_goal_position_y = alloc_float_array([-pos.y for pos in goal_positions[i]])
-        ent.multi_goal_position_z = alloc_float_array([0 for _pos in goal_positions[i]]) # TODO: Height dimension
-        ent.max_speed = max_speed * (1 + random.uniform(-0.1, 0.1)) / 3.6
-        ent.lane_center_reward_coefficient = random.uniform(5e-5, 5e-4) if random.uniform(0, 1) < 0.5 else random.uniform(5e-4, 5e-3)
-        ent.comfort_reward_coefficient = random.uniform(1e-4, 1e-3) if random.uniform(0, 1) < 0.5 else random.uniform(1e-3, 1e-2)
-        ent.lane_align_reward_coefficient = random.uniform(5e-5, 5e-3) if random.uniform(0, 1) < 0.5 else random.uniform(5e-3, 5e-2)
-        ent.collision_reward_coefficient = random.uniform(0.2, 1.0)
-        ent.safety_reward_coefficient = random.uniform(0, 1.0)
-        ent.offroad_reward_coefficient = random.uniform(0, 1.0)
-        ent.stop_line_reward_coefficient = random.uniform(0, 1.0)
-        ent.priority_violation_reward_coefficient = random.uniform(0.2, 1.0)
-        ent.speed_limit_coefficient = random.uniform(0, 2e-3)
-        ent.lane_center_bias = random.uniform(-0.3, 0.3)
-        ent.goal_radius = random.uniform(0.5, 3)
-        ent.object_detection_distance = random.uniform(40, 60)
-        ent.observation_errors_enabled = random.random() < 0.25
-        ent.hide_other_vehicles_fraction = random.uniform(0.01, 0.04)
-        ent.friction_coefficient = random.uniform(0.7, 1.3)
-        ent.acceleration_gain = random.uniform(0.9, 1.1)
-        ent.steering_gain = random.uniform(0.9, 1.1)
-        ent.wheelbase = random.uniform(0.55, 0.65) * ent.length
-        ent.low_steering_rate = 0.018 * random.uniform(0.8, 1.2)
-        ent.high_steering_rate = 0.033 * random.uniform(0.8, 1.2)
-        ent.low_steering_rate_error = 0.01 * random.uniform(0.8, 1.2)
-        ent.high_steering_rate_error = 0.1 * random.uniform(0.8, 1.2)
-        ent.mark_as_expert = 0
-
-    for i in range(num_stationary_objects):
-        spawn_pos = stationary_spawn_positions[i]
-        heading = stationary_spawn_headings[i]
-        width, vehicle_length, height = stationary_vehicle_dimensions[i]
-
-        ent = entities[i+num_agents]
-        ent.type = 1
-        ent.array_size = 1
-        ent.traj_valid = alloc_int_array([1])
-        ent.traj_x = alloc_float_array([-spawn_pos.x])
-        ent.traj_y = alloc_float_array([-spawn_pos.y])
-        ent.traj_z = alloc_float_array([0]) # TODO: Height dimension
-        ent.traj_heading = alloc_float_array([heading])
-        ent.traj_vx = alloc_float_array([0])
-        ent.traj_vy = alloc_float_array([0])
-        ent.traj_vz = alloc_float_array([0])
-        ent.width = width
-        ent.length = vehicle_length
-        ent.height = height
-        #ent.goal_position_x = ent.traj_x
-        #ent.goal_position_y = ent.traj_y
-        #ent.goal_position_z = ent.traj_z
-        ent.mark_as_expert = 1
-
-    for i, (sequence, dimensions, goal) in enumerate(pedestrians):
-        ent = entities[i+num_agents+num_stationary_objects]
-        ent.type = 1
-        ent.array_size = sequence.shape[1]
-        zeros = np.zeros(ent.array_size, dtype=np.float32)
-        ent.traj_valid = alloc_int_array(np.ones(ent.array_size, dtype=np.int32))
-        ent.traj_x = alloc_float_array(sequence[0])
-        ent.traj_y = alloc_float_array(sequence[1])
-        ent.traj_z = alloc_float_array(zeros)
-        ent.traj_heading = alloc_float_array(sequence[4])
-        ent.traj_vx = alloc_float_array(sequence[2])
-        ent.traj_vy = alloc_float_array(sequence[3])
-        ent.traj_vz = alloc_float_array(zeros)
-        ent.width, ent.length, ent.height = dimensions
-        ent.goal_position_x = -goal[0]
-        ent.goal_position_y = -goal[1]
-        ent.mark_as_expert = 1
-
-    for i, (pose, dimensions) in enumerate(obstacles, num_agents + num_stationary_objects + num_walking_pedestrians):
-        ent = entities[i]
-        ent.type = 1  # Existing generic actor format keeps policy observations compatible.
-        ent.array_size = 1
-        ent.traj_valid = alloc_int_array([1])
-        ent.traj_x = alloc_float_array([-pose[0]])
-        ent.traj_y = alloc_float_array([-pose[1]])
-        ent.traj_z = alloc_float_array([0])
-        ent.traj_heading = alloc_float_array([pose[2] + math.pi])
-        ent.traj_vx = alloc_float_array([0])
-        ent.traj_vy = alloc_float_array([0])
-        ent.traj_vz = alloc_float_array([0])
-        ent.width, ent.length, ent.height = dimensions
-        ent.goal_position_x = ent.traj_x[0]
-        ent.goal_position_y = ent.traj_y[0]
-        ent.mark_as_expert = 1
-
-    # C takes ownership of actors; roads and their grid are owned by the capsule.
-    return (num_objects, shared_num_roads, addressof(entities.contents),
-            shared_roads_address, shared_road_map)
+def generate_map():
+    """Generate fresh actors and transfer them with the shared road-map capsule."""
+    include_static_objects = random.uniform(0, 1) < 0.5
+    parked = stationary_objects_per_generated_map if include_static_objects else 0
+    obstacles = obstacles_per_generated_map if include_static_objects else 0
+    counts = (agents_per_generated_map, parked, pedestrians_per_generated_map, obstacles)
+    if min(counts) < 0 or sum(counts) > MAX_GENERATED_ACTORS:
+        raise ValueError(f"Generated population must be nonnegative and within native limit of {MAX_GENERATED_ACTORS} actors")
+    roads = get_shared_static_road_map()
+    pool = get_pedestrian_trajectory_pool() if pedestrians_per_generated_map else None
+    scooters = round(pedestrians_per_generated_map * pool.metadata['scooter_fraction']) if pool else 0
+    return get_native_geometry().generate(
+        roads, random, *counts, goals_per_agent, scooters,
+        (VEHICLE_PROFILES, vehicle_weights), (STATIONARY_OBJECT_PROFILES, stationary_object_weights),
+        pool, (PEDESTRIAN_DIMENSIONS, SCOOTER_DIMENSIONS),
+    )
 
 
 def save_map_pdf(map_tuple, path="generated_map.pdf"):
@@ -1613,6 +1423,7 @@ def save_map_binary(map_tuple, path):
                 f.write(struct.pack("ffffffi", 0, 0, 0, 0, 0, 0, stop_line_id))
 
 if __name__ == "__main__":
+    generate_map()
     t1 = time.time()
     map_data = generate_map()
     t2 = time.time()
