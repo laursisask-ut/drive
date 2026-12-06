@@ -69,10 +69,11 @@ static int priority_trace_segment(const Drive* env, const PriorityShape* shape, 
             path->entry_gate = gate;
             path->remaining_at_entry = remaining;
         }
-        if (!priority_gate_precedes(entrant->role, entrant->gate, role, gate)) return 0;
+        if (!priority_gate_precedes(entrant->role, entrant->gate, role, gate, path->check)) return 0;
     }
     branch->inside = 1;
-    if (path->through_junction) branch->remaining = INFINITY;
+    // Exit order considers the full crossing if the approach reaches the gate in time.
+    if (path->check == PRIORITY_EXIT_ORDER) branch->remaining = INFINITY;
     double last = fmin(1, fmin(leave, start + branch->remaining / length));
     if (path->count == path->capacity)
         path->spans = priority_grow(path->spans, &path->capacity, sizeof(*path->spans));

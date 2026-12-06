@@ -38,6 +38,7 @@
 #define MAP_ENTITY_TYPE_MASK 0xFF
 #define MAP_TRAFFIC_LIGHT_YIELD_FLAG 0x200
 #define MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG 0x400
+#define MAP_LANE_LEFT_TURN_FLAG 0x1000
 
 #define TRAFFIC_LIGHT_OFF 0
 #define TRAFFIC_LIGHT_RED 1
@@ -217,6 +218,7 @@ struct StaticRoadEntity {
     int traffic_light_off_type; // STOP_SIGN for yield rules, NONE for priority.
     float speed_limit; // m/s; zero uses DEFAULT_SPEED_LIMIT.
     int stop_line_id; // Tartu OSM way ID for a signal, or zero when unavailable.
+    int turns_left; // ROAD_LANE with the OSM lanelet tag turn_direction=left.
 };
 
 typedef struct {
@@ -1024,6 +1026,7 @@ static void split_legacy_entities(Drive* env) {
         Entity* e = &combined[env->num_objects + i];
         StaticRoadEntity* road = &env->static_road_entities[i];
         road->type = e->type & MAP_ENTITY_TYPE_MASK;
+        road->turns_left = road->type == ROAD_LANE && (e->type & MAP_LANE_LEFT_TURN_FLAG);
         road->traffic_light_off_type = (e->type & MAP_TRAFFIC_LIGHT_YIELD_FLAG) ? STOP_SIGN : NONE;
         road->array_size = e->array_size;
         road->traj_x = e->traj_x;
@@ -1057,6 +1060,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
         e->observation_errors_enabled = (e->type & MAP_OBSERVATION_ERRORS_FLAG) != 0;
         int is_v2 = (e->type & 256) != 0;
         int has_light_sequence = (e->type & MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG) != 0;
+        int turns_left = (e->type & MAP_LANE_LEFT_TURN_FLAG) != 0;
         int light_off_type = (e->type & MAP_TRAFFIC_LIGHT_YIELD_FLAG) ? STOP_SIGN : NONE;
         e->type &= MAP_ENTITY_TYPE_MASK;
         fread(&e->array_size, sizeof(int), 1, file);
@@ -1149,6 +1153,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
             }
             StaticRoadEntity* road = &env->static_road_entities[env->num_roads++];
             road->type = e->type;
+            road->turns_left = road->type == ROAD_LANE && turns_left;
             road->array_size = e->array_size;
             road->traj_x = e->traj_x;
             road->traj_y = e->traj_y;
@@ -3135,6 +3140,7 @@ static void saveReplayToFile(Drive* env) {
     for (int i = 0; i < env->num_roads; i++) {
         const StaticRoadEntity* road = &env->static_road_entities[i];
         int raw_type = road->type;
+        if (road->type == ROAD_LANE && road->turns_left) raw_type |= MAP_LANE_LEFT_TURN_FLAG;
         const int* light_states = road->traffic_light_idx >= 0
             ? env->export_log.traffic_light_states + (size_t)road->traffic_light_idx * env->export_log.capacity : NULL;
         if (light_states) raw_type |= MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG;
@@ -4733,7 +4739,7 @@ static int priority_view_on_main_road(const Drive* env, int index, int actor) {
 
 static inline void highlight_main_road_approaches(Drive* env, const PriorityViewArea* areas,
                                                  int area_count, uint8_t* highlights) {
-    const PriorityVisit yielding = {.role=PRIORITY_YIELD};
+    const PriorityVisit yielding = {.role=PRIORITY_YIELD, .gate=-1};
     int count = env->active_agent_count + env->expert_static_car_count;
     for (int i = 0; i < count; i++) {
         int actor = i < env->active_agent_count ? env->active_agent_indices[i] :
@@ -4753,7 +4759,7 @@ static inline void highlight_main_road_approaches(Drive* env, const PriorityView
                 main_road = 0;
                 break;
             }
-            const PriorityPath* path = priority_project_vehicle_path(env, shape, car, reach, &yielding);
+            const PriorityPath* path = priority_project_vehicle_path(env, shape, car, reach, &yielding, PRIORITY_CORRIDOR);
             if (!path || path->entry_gate < 0) continue;
             int main = areas[j].signed_yield && priority_role(env, path->entry_gate) == PRIORITY_MAIN;
             if (path->remaining_at_entry > closest_remaining ||

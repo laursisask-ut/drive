@@ -31,7 +31,10 @@ import numpy as np
 from pufferlib.ocean.drive.pedestrian_routing import DEFAULT_TRAJECTORY_POINTS
 from pufferlib.ocean.drive.obstacle_spawns import load_obstacle_positions
 from pufferlib.ocean.drive.observation import HISTORY_CAPACITY
-from pufferlib.ocean.drive.road_types import STOP_SIGN, TRAFFIC_LIGHT_STOP_LINE, RIGHT_HAND_STOP_LINE, TRAFFIC_LIGHT_YIELD_FLAG, stop_line_fallback_type
+from pufferlib.ocean.drive.road_types import (
+    LANE_LEFT_TURN_FLAG, RIGHT_HAND_STOP_LINE, ROAD_LANE, STOP_SIGN, TRAFFIC_LIGHT_STOP_LINE,
+    TRAFFIC_LIGHT_YIELD_FLAG, stop_line_fallback_type,
+)
 
 from lanelet2.io import Origin, load
 from lanelet2.projection import UtmProjector
@@ -155,6 +158,7 @@ class StaticRoadEntity(Structure):
         ("traffic_light_off_type", c_int),
         ("speed_limit", c_float),  # m/s
         ("stop_line_id", c_int),
+        ("turns_left", c_int),
     ]
 
 utm_origin_lat = 58.385345
@@ -1119,7 +1123,7 @@ def lanelet_speed_limit(lanelet):
 
 
 def generate_shared_static_road_entities():
-    def add_linestring_segments_in_box(entity_type, linestring, traffic_light_idx=-1, speed_limit=0.0):
+    def add_linestring_segments_in_box(entity_type, linestring, traffic_light_idx=-1, speed_limit=0.0, turns_left=False):
         x = []
         y = []
         z = []
@@ -1130,14 +1134,16 @@ def generate_shared_static_road_entities():
         if x:
             off_type = stop_line_fallback_type(linestring.attributes) if entity_type == TRAFFIC_LIGHT_STOP_LINE else 0
             stop_line_id = linestring.id if entity_type == TRAFFIC_LIGHT_STOP_LINE else 0
-            roads.append((entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id))
+            roads.append((entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id, turns_left))
 
     roads = []
     for lanelet in lanelet2_map.laneletLayer:
         if "subtype" not in lanelet.attributes:
             continue
         if lanelet.attributes["subtype"] == "road":
-            add_linestring_segments_in_box(4, lanelet.centerline, speed_limit=lanelet_speed_limit(lanelet))
+            turns_left = "turn_direction" in lanelet.attributes and lanelet.attributes["turn_direction"] == "left"
+            add_linestring_segments_in_box(ROAD_LANE, lanelet.centerline, speed_limit=lanelet_speed_limit(lanelet),
+                                           turns_left=turns_left)
         elif lanelet.attributes["subtype"] == "crosswalk":
             add_linestring_segments_in_box(8, lanelet.leftBound)
             add_linestring_segments_in_box(8, lanelet.rightBound)
@@ -1166,7 +1172,7 @@ def generate_shared_static_road_entities():
 
     entities = alloc_static_road_entities(len(roads))
 
-    for i, (entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id) in enumerate(roads):
+    for i, (entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id, turns_left) in enumerate(roads):
         ent = entities[i]
         ent.type = entity_type
         ent.array_size = len(x)
@@ -1177,6 +1183,7 @@ def generate_shared_static_road_entities():
         ent.traffic_light_off_type = off_type
         ent.speed_limit = speed_limit
         ent.stop_line_id = stop_line_id
+        ent.turns_left = turns_left
 
     return entities, len(roads)
 
@@ -1386,6 +1393,8 @@ def save_map_binary(map_tuple, path):
             expand_static = is_object and ent.mark_as_expert and ent.array_size == 1
             size = PEDESTRIAN_TRAJECTORY_POINTS if expand_static else ent.array_size
             raw_type = ent.type | 256 if is_object else ent.type
+            if ent.type == ROAD_LANE and getattr(ent, "turns_left", False):
+                raw_type |= LANE_LEFT_TURN_FLAG
             if is_object and ent.observation_errors_enabled:
                 raw_type |= 0x800  # MAP_OBSERVATION_ERRORS_FLAG
             if ent.type == TRAFFIC_LIGHT_STOP_LINE and getattr(ent, "traffic_light_off_type", 0) == STOP_SIGN:

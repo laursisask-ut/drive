@@ -14,6 +14,7 @@ typedef struct { int area, role; float ax, ay, bx, by; int64_t osm_id; } Priorit
 #include "tartu_priority_areas.h"
 
 enum { PRIORITY_MAIN, PRIORITY_YIELD, PRIORITY_RIGHT, PRIORITY_SIGNAL };
+typedef enum { PRIORITY_CORRIDOR, PRIORITY_EXIT_ORDER, PRIORITY_LEFT_TURN_CORRIDOR } PriorityCheck;
 #define PRIORITY_AREAS (sizeof(priority_shapes) / sizeof(priority_shapes[0]))
 #define PRIORITY_BARS (sizeof(priority_bars) / sizeof(priority_bars[0]))
 #define PRIORITY_LOOKAHEAD_SECONDS 5.0
@@ -39,7 +40,7 @@ typedef struct {
     int count, capacity;
     int entry_gate; // Closest reachable entry before filtering by priority.
     double remaining_at_entry;
-    int through_junction; // For debt, the five-second budget applies only up to entry.
+    PriorityCheck check;
 } PriorityPath;
 typedef struct { int road, inside; double remaining; } PriorityPathLane;
 typedef struct {
@@ -175,14 +176,35 @@ static int priority_circulating(const PriorityShape* shape, const Entity* vehicl
     return aligned;
 }
 
-static int priority_gate_precedes(int role, int gate, int other_role, int other_gate) {
-    if (other_role == PRIORITY_SIGNAL) return 0;
-    if (role == PRIORITY_YIELD) return other_role == PRIORITY_MAIN;
-    if (role != PRIORITY_RIGHT || gate < 0 || other_gate < 0) return 0;
+static int priority_gate_on_right(int gate, int other_gate) {
+    if (gate < 0 || other_gate < 0) return 0;
     const PriorityGate* own = &priority_gates[gate];
     const PriorityGate* arm = &priority_gates[other_gate];
     return own->dx * arm->dy - own->dy * arm->dx > .342f &&
         own->dx * (arm->y - own->y) - own->dy * (arm->x - own->x) < 0;
+}
+
+static int priority_gates_opposing(int gate, int other_gate) {
+    if (gate < 0 || other_gate < 0) return 0;
+    const PriorityGate* own = &priority_gates[gate];
+    const PriorityGate* other = &priority_gates[other_gate];
+    const float cos_45 = .70710678f;
+    if (own->dx * other->dx + own->dy * other->dy > -cos_45) return 0;
+    float dx = other->x - own->x, dy = other->y - own->y;
+    // Each entry must also face the opposite arm. Side-by-side lanes can have opposite headings.
+    float forward = cos_45 * hypotf(dx, dy);
+    return own->dx * dx + own->dy * dy > forward && other->dx * dx + other->dy * dy < -forward;
+}
+
+static int priority_gate_precedes(int role, int gate, int other_role, int other_gate, PriorityCheck check) {
+    if (other_role == PRIORITY_SIGNAL) return 0;
+    if (role == PRIORITY_YIELD && other_role == PRIORITY_MAIN) return 1;
+    if (role == PRIORITY_RIGHT) return priority_gate_on_right(gate, other_gate);
+    if (check == PRIORITY_EXIT_ORDER || role != other_role) return 0;
+    if (priority_gate_on_right(gate, other_gate)) return 1;
+    // At a skewed junction the other driver can already owe ego priority from the right.
+    return check == PRIORITY_LEFT_TURN_CORRIDOR && priority_gates_opposing(gate, other_gate) &&
+        !priority_gate_on_right(other_gate, gate);
 }
 
 static int priority_position(float x, float y) {
@@ -264,7 +286,7 @@ static float priority_corridor_scale(float seconds) {
 static void init_priority_tracker(Drive* env) {
     PriorityTracker* tracker = calloc(1, sizeof(*tracker));
     if (!tracker) abort();
-    for (int side = 0; side < 2; side++) tracker->debt_search[side].path.through_junction = 1;
+    for (int side = 0; side < 2; side++) tracker->debt_search[side].path.check = PRIORITY_EXIT_ORDER;
     memset(tracker->road_for_bar, -1, sizeof(tracker->road_for_bar));
     unsigned char complete_bar[PRIORITY_BARS] = {0};
     int matched = 0;
@@ -382,8 +404,16 @@ static const PriorityPath* priority_project_path(Drive* env, const PriorityShape
 }
 
 static const PriorityPath* priority_project_vehicle_path(Drive* env, const PriorityShape* shape,
-        const Entity* car, double reach, const PriorityVisit* yielding) {
-    return priority_project_path(env, shape, car, reach, yielding, &env->priority_tracker->path_search);
+        const Entity* car, double reach, const PriorityVisit* yielding, PriorityCheck check) {
+    PriorityPathSearch* search = &env->priority_tracker->path_search;
+    search->path.check = check;
+    return priority_project_path(env, shape, car, reach, yielding, search);
+}
+
+static const StaticRoadEntity* priority_current_lane(const Drive* env, const Entity* car) {
+    int idx = car->current_lane_idx;
+    if (idx < 0 || idx >= env->num_roads || env->static_road_entities[idx].type != ROAD_LANE) return NULL;
+    return &env->static_road_entities[idx];
 }
 
 // The visualizer also uses geometric overlaps beyond a slow or stopped car's
@@ -391,10 +421,15 @@ static const PriorityPath* priority_project_vehicle_path(Drive* env, const Prior
 static int priority_blocks_path(Drive* env, const PriorityShape* shape, const PriorityVisit* yielding,
                                 const Entity* other, const PriorityVisit* physical, double* seconds_to_contact) {
     const Entity* ego = &env->entities[yielding->actor];
+    const StaticRoadEntity* ego_lane = priority_current_lane(env, ego);
+    const StaticRoadEntity* other_lane = priority_current_lane(env, other);
+    PriorityCheck check = ego_lane && ego_lane->turns_left && other_lane && !other_lane->turns_left
+        ? PRIORITY_LEFT_TURN_CORRIDOR : PRIORITY_CORRIDOR;
     *seconds_to_contact = INFINITY;
     if (shape->ring_points) {
         if (!physical || !physical->on_ring || physical->joined_ring >= yielding->joined_ring) return 0;
-    } else if (physical && !priority_gate_precedes(yielding->role, yielding->gate, physical->role, physical->gate)) {
+    } else if (physical && !priority_gate_precedes(yielding->role, yielding->gate, physical->role,
+                                                   physical->gate, check)) {
         return 0;
     }
     if (physical && check_aabb_collision(ego, other)) {
@@ -405,7 +440,7 @@ static int priority_blocks_path(Drive* env, const PriorityShape* shape, const Pr
     // The lane projection can be up to four metres from the current position.
     double radius = reach + 4 + .5*(hypot(ego->length, ego->width) + hypot(other->length, other->width));
     if (hypot(ego->x - other->x, ego->y - other->y) > radius) return 0;
-    const PriorityPath* path = priority_project_vehicle_path(env, shape, other, reach, physical ? NULL : yielding);
+    const PriorityPath* path = priority_project_vehicle_path(env, shape, other, reach, physical ? NULL : yielding, check);
     if (!path) return 0;
     double nearest = INFINITY;
     for (int i = 0; i < path->count; i++) {
@@ -421,13 +456,30 @@ static int priority_blocks_path(Drive* env, const PriorityShape* shape, const Pr
     return 1;
 }
 
+static int priority_checks_corridor(const Drive* env, const PriorityShape* shape, const PriorityVisit* visit) {
+    if (visit->role != PRIORITY_MAIN)
+        return visit->role == PRIORITY_YIELD || visit->role == PRIORITY_RIGHT;
+    if (shape->ring_points || visit->gate < 0) return 0;
+    const StaticRoadEntity* lane = priority_current_lane(env, &env->entities[visit->actor]);
+    PriorityCheck check = lane && lane->turns_left ? PRIORITY_LEFT_TURN_CORRIDOR : PRIORITY_CORRIDOR;
+    int signed_yield = 0, main_has_priority = 0;
+    for (int gate = shape->gate; gate < shape->gate + shape->gates; gate++) {
+        int bar = priority_gates[gate].bar;
+        if (bar < 0 || priority_bars[bar].role == PRIORITY_MAIN)
+            main_has_priority |= priority_gate_precedes(PRIORITY_MAIN, visit->gate, PRIORITY_MAIN, gate, check);
+        else if (priority_role(env, gate) == PRIORITY_YIELD)
+            signed_yield = 1;
+    }
+    return signed_yield && main_has_priority;
+}
+
 static void priority_check_overlaps(Drive* env, int idx, ActorObservationGrid* grid) {
     PriorityAreaState* area = &env->priority_tracker->areas[idx];
     unsigned char* blockers = env->priority_tracker->corridor_blockers;
     for (int i = 0; i < area->count; i++) {
         PriorityVisit* visit = &area->visits[i];
         if (isfinite(visit->exited)) continue;
-        if (visit->role != PRIORITY_YIELD && visit->role != PRIORITY_RIGHT) continue;
+        if (!priority_checks_corridor(env, &priority_shapes[idx], visit)) continue;
         if (visit->penalized && !blockers) continue;
         const Entity* ego = &env->entities[visit->actor];
         int checked_stop_line = visit->waiting_at_stop_line;

@@ -38,7 +38,7 @@ static int priority_debt_precedes(const PriorityShape* shape, const PriorityVisi
     if (!other || other->entered > at)
         return !shape->ring_points && !priority_inside(shape, pose->x, pose->y);
     if (shape->ring_points) return priority_circulating(shape, pose);
-    return priority_gate_precedes(ego->role, ego->gate, other->role, other->gate);
+    return priority_gate_precedes(ego->role, ego->gate, other->role, other->gate, PRIORITY_EXIT_ORDER);
 }
 
 static const PriorityPath* priority_blocker_route(Drive* env, const PriorityShape* shape,

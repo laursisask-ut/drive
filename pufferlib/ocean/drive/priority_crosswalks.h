@@ -2,7 +2,7 @@
 #define DRIVE_PRIORITY_CROSSWALKS_H
 
 #define CROSSWALK_SIDE_CLEARANCE 0.5
-#define CROSSWALK_WAITING_SPEED_LIMIT (5.0f / 3.6f) // m/s
+#define CROSSWALK_WAITING_SPEED_LIMIT (10.0f / 3.6f) // m/s
 #define CROSSWALK_WAITING_FULL_PENALTY_SPEED (30.0f / 3.6f) // m/s
 
 // Crosswalks are sorted by xmin. Start with the first potentially overlapping crossing.
