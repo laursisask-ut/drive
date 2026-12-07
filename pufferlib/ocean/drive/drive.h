@@ -4597,19 +4597,20 @@ void c_step(Drive* env){
         int lane_aligned = e->metrics_array[LANE_ALIGNED_IDX];
         float lateral_offset = e->metrics_array[LANE_LATERAL_OFFSET_IDX];
         float lane_heading_angle_diff = e->lane_heading_angle_diff;
+        float speed = sqrtf(e->vx*e->vx + e->vy*e->vy);
+        float lane_reward_speed_factor = fminf(1.0f, speed / (30.0f / 3.6f));
 
         env->logs[i].lane_alignment_rate += lane_aligned;
 
         if (lateral_offset > -100.0f && lane_heading_angle_diff < M_PI/3.0f) {
             float lane_center_reward = e->lane_center_reward_coefficient * (-fabsf(e->lane_center_bias - lateral_offset) + 0.05f / expf(fabsf(lateral_offset - e->lane_center_bias) - 0.5f));
+            if (lane_center_reward > 0.0f) lane_center_reward *= lane_reward_speed_factor;
             env->rewards[i] += lane_center_reward;
             record_reward_component(env, i, REWARD_COMPONENT_LANE_CENTER, lane_center_reward);
             if (e->lane_center_reward_coefficient > 0.0f) {
                 record_lane_center_offset_count(env, lateral_offset, e->lane_center_bias);
             }
         }
-
-        float speed = sqrtf(e->vx*e->vx + e->vy*e->vy);
 
         float speed_limit_reward = compute_speed_limit_reward(env, e, speed);
         env->rewards[i] += speed_limit_reward;
@@ -4621,6 +4622,7 @@ void c_step(Drive* env){
             env->logs[i].close_to_lane += 1.0f;
 
             float lane_align_reward = e->lane_align_reward_coefficient * (fminf(cosf(lane_heading_angle_diff), 0.0f) + 0.0025f * (1 - lane_heading_angle_diff / M_PI * 2.0f));
+            if (lane_align_reward > 0.0f) lane_align_reward *= lane_reward_speed_factor;
             env->rewards[i] += lane_align_reward;
             record_reward_component(env, i, REWARD_COMPONENT_LANE_ALIGNMENT, lane_align_reward);
 

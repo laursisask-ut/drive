@@ -17,12 +17,21 @@ constexpr double pi = 3.14159265358979323846;
 static Pose pose_from(std::array<double, 3> xyz) { return {xyz[0], xyz[1], xyz[2]}; }
 
 static Geometry read_geometry(py::iterable lanes, py::iterable spawns, py::iterable parking,
-                              py::iterable borders, py::array_t<float> obstacles, py::dict rules) {
+                              py::iterable borders, py::array_t<float> obstacles, py::dict rules,
+                              py::iterable crosswalk_spawns) {
     Geometry g({rules["cell_size"].cast<double>(), rules["width_margin"].cast<double>(),
                 rules["length_margin"].cast<double>(), rules["clearance"].cast<double>(),
                 rules["parking_max_length"].cast<double>(), rules["parking_overhang"].cast<double>(),
                 rules["parking_gap"].cast<double>(), rules["obstacle_max_area"].cast<double>(),
-                rules["pedestrians_per_route"].cast<int>()});
+                rules["pedestrians_per_route"].cast<int>(), rules.attr("get")("waiting_pedestrians", 0).cast<int>(),
+                rules.attr("get")("waiting_setback", py::make_tuple(0., 0.)).cast<std::array<double, 2>>()});
+    for (auto area : crosswalk_spawns) {
+        auto& poses = g.crosswalk_spawns.emplace_back();
+        for (auto pose : py::reinterpret_borrow<py::iterable>(area))
+            poses.push_back(pose_from(pose.cast<std::array<double, 3>>()));
+    }
+    if (g.rules.waiting_pedestrians < 0 || size_t(g.rules.waiting_pedestrians) > g.crosswalk_spawns.size())
+        throw py::value_error("Waiting pedestrian target must be within the number of crosswalks");
     for (auto item : lanes) {
         auto [points, following, length, speed] =
             item.cast<std::tuple<std::vector<Point>, std::vector<int>, double, double>>();
@@ -317,6 +326,40 @@ static float* copy_channel(const float* src, size_t size) {
     return dst;
 }
 
+static Dimensions pedestrian_dimensions(Random& rng, const SizeRanges& ranges) {
+    Dimensions dims;
+    for (int k = 0; k < 3; ++k) dims[k] = rng.uniform(ranges[k][0], ranges[k][1]);
+    return dims;
+}
+
+static void place_waiting_pedestrians(Entity* data, const Geometry& g, Occupancy& occupied, Random& rng,
+                                      int count, const SizeRanges& sizes) {
+    if (!count) return;
+    int placed = 0;
+    // Keep a walker's draw when a candidate is blocked so collisions don't bias the setback distribution.
+    std::vector<double> setbacks(count);
+    for (double& setback : setbacks) setback = rng.uniform(g.rules.waiting_setback[0], g.rules.waiting_setback[1]);
+    for (int area : rng.permutation(int(g.crosswalk_spawns.size()))) {
+        const auto& poses = g.crosswalk_spawns[area];
+        Dimensions dims = pedestrian_dimensions(rng, sizes);
+        for (int index : rng.permutation(int(poses.size()))) {
+            Pose pose = poses[index];
+            pose.x -= setbacks[placed] * pose.cos_h;
+            pose.y -= setbacks[placed] * pose.sin_h;
+            if (occupied.collides(pose, dims) || g.border_collision({pose, dims[0]/2, dims[1]/2})) continue;
+            Entity& e = data[placed++];
+            single_pose(e, pose, dims, 0, true);
+            e.goal_position_x = e.traj_x[0];
+            e.goal_position_y = e.traj_y[0];
+            occupied.place(pose, dims);
+            if (placed == count) return;
+            break;  // At most one waiting walker per crosswalk.
+        }
+    }
+    throw std::runtime_error("Only found " + std::to_string(placed) + " of " + std::to_string(count)
+                             + " distinct crosswalks for waiting pedestrians");
+}
+
 static void place_pedestrians(Entity* data, const Geometry& g, Occupancy& occupied, Random& rng,
                               py::object pool, int count, int scooters, const std::array<SizeRanges, 2>& sizes) {
     if (!count) return;
@@ -341,8 +384,7 @@ static void place_pedestrians(Entity* data, const Geometry& g, Occupancy& occupi
         if (!remaining[kind]) continue;
         int& in_corridor = corridor_counts[corridors.data()[j]];
         if (in_corridor >= g.rules.pedestrians_per_route) continue;
-        Dimensions dims;
-        for (int k = 0; k < 3; ++k) dims[k] = rng.uniform(sizes[kind][k][0], sizes[kind][k][1]);
+        Dimensions dims = pedestrian_dimensions(rng, sizes[kind]);
         Pose pose(-double(rows(j, 0, 0)), -double(rows(j, 1, 0)), double(rows(j, 4, 0)) - pi);
         if (occupied.collides(pose, dims)) continue;
         occupied.place(pose, dims);
@@ -446,7 +488,10 @@ static py::tuple generate(const Geometry& g, py::tuple roads, py::object rng_mod
     auto parking_queue = rng.permutation(parked ? int(g.parking.size()) : 0);
     auto speeds = place_drivers(actors.data, g, occupied, rng, moving_profiles, spawn_queue, drivers, goals);
     place_parked(actors.data + drivers, g, occupied, rng, parked_profiles, parking_queue, parked);
-    place_pedestrians(actors.data + drivers + parked, g, occupied, rng, pool, pedestrians, scooters, pedestrian_sizes);
+    int waiting = std::min(g.rules.waiting_pedestrians, pedestrians - scooters);
+    Entity* walkers = actors.data + drivers + parked;
+    place_waiting_pedestrians(walkers, g, occupied, rng, waiting, pedestrian_sizes[0]);
+    place_pedestrians(walkers + waiting, g, occupied, rng, pool, pedestrians - waiting, scooters, pedestrian_sizes);
     place_obstacles(actors.data + drivers + parked + pedestrians, g, occupied, rng, obstacles);
     for (int i = 0; i < drivers; ++i) sample_parameters(actors.data[i], speeds[i], rng);
     auto result = py::make_tuple(total, roads[0], reinterpret_cast<uintptr_t>(actors.data), roads[1], roads[2]);
@@ -458,6 +503,7 @@ static py::tuple generate(const Geometry& g, py::tuple roads, py::object rng_mod
 
 PYBIND11_MODULE(_mapgen, m) {
     py::class_<mapgen::Geometry>(m, "Geometry")
-        .def(py::init(&mapgen::read_geometry))
+        .def(py::init(&mapgen::read_geometry), py::arg("lanes"), py::arg("spawns"), py::arg("parking"),
+             py::arg("borders"), py::arg("obstacles"), py::arg("rules"), py::arg("crosswalk_spawns") = py::tuple())
         .def("generate", &mapgen::generate);
 }

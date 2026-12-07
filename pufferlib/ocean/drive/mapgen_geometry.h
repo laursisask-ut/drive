@@ -173,7 +173,8 @@ struct Parking {
 struct Rules {
     double cell_size, width_margin, length_margin, clearance;
     double parking_max_length, parking_overhang, parking_gap, obstacle_max_area;
-    int pedestrians_per_route;
+    int pedestrians_per_route, waiting_pedestrians;
+    std::array<double, 2> waiting_setback;
 };
 
 struct Geometry {
@@ -184,6 +185,7 @@ struct Geometry {
     std::vector<Spawn> spawns;
     std::vector<Parking> parking;
     std::vector<Point> obstacles;
+    std::vector<std::vector<Pose>> crosswalk_spawns;
 
     explicit Geometry(Rules rules) : rules(rules), borders(GridLayout{rules.cell_size}) {}
 

@@ -177,6 +177,8 @@ PEDESTRIAN_TRAJECTORY_POINTS = DEFAULT_TRAJECTORY_POINTS
 PEDESTRIAN_POOL_SIZE = 262144
 PEDESTRIAN_POOL_PATH = MAPGEN_CACHE_PATH.parent / "pedestrian_trajectories"
 SCOOTER_FRACTION = 0.1
+WAITING_CROSSWALK_FRACTION = 0.2
+WAITING_CROSSWALK_SETBACK = (-0.1, 2.0)  # Metres from the entrance, positive towards the sidewalk.
 # Width, length, and rider-inclusive height ranges, in metres.
 PEDESTRIAN_DIMENSIONS = ((0.36, 0.6), (0.2, 0.6), (1.4, 2.2))
 SCOOTER_DIMENSIONS = ((0.5, 0.7), (1.2, 1.6), (1.7, 2.3))
@@ -1204,6 +1206,45 @@ def get_shared_static_road_map():
         _shared_static_road_map = (count, address, owner)
     return _shared_static_road_map
 
+
+def crosswalk_waiting_spawns():
+    """Group entrance poses by the priority crosswalk their setback range crosses."""
+    from pufferlib.ocean.drive import binding
+
+    poses = []
+    for lane in map_lanelets:
+        if "subtype" not in lane.attributes or lane.attributes["subtype"] != "crosswalk":
+            continue
+        center = lane.centerline
+        if len(center) < 2:
+            continue
+        for end, neighbor in ((0, 1), (-1, -2)):
+            left, right = lane.leftBound[end], lane.rightBound[end]
+            # Measure perpendicular to the entrance, including on skewed crossings.
+            dx, dy = left.y - right.y, right.x - left.x
+            inward = dx * (center[neighbor].x - center[end].x) + dy * (center[neighbor].y - center[end].y)
+            if inward == 0:
+                continue
+            heading = math.atan2(dy, dx) if inward > 0 else math.atan2(-dy, -dx)
+            for across in (0.25, 0.5, 0.75):
+                x = left.x + across * (right.x - left.x)
+                y = left.y + across * (right.y - left.y)
+                poses.append((x, y, heading))
+
+    anchors = np.asarray(poses, dtype=np.float64).reshape(-1, 3)
+    # Simulator XY negates map XY, so moving back adds the map's inward normal.
+    curb = -anchors[:, :2]
+    outward = np.column_stack((np.cos(anchors[:, 2]), np.sin(anchors[:, 2])))
+    near, far = WAITING_CROSSWALK_SETBACK
+    segments = np.column_stack((curb + near * outward, curb + far * outward))
+    count, indices = binding.unique_crosswalk_areas(get_shared_static_road_map()[2], segments, near)
+    spawns = [[] for _ in range(count)]
+    for index, pose in zip(indices, poses):
+        if index >= 0:
+            spawns[index].append(pose)
+    return spawns
+
+
 MAX_GENERATED_ACTORS = 16384  # Must match MAX_AGENTS in entity.h.
 agents_per_generated_map = int(os.getenv("AGENTS_PER_MAP", "5120"))
 stationary_objects_per_generated_map = 2048
@@ -1242,6 +1283,7 @@ def get_native_geometry():
 
     parking = ((p.pose, p.border_id, p.outward_sign, p.first_segment, p.end_segment,
                 p.border_min, p.border_max) for p in map_parked_spawn_positions)
+    crosswalk_spawns = crosswalk_waiting_spawns()
     _native_geometry = _mapgen.Geometry(
         lane_geometry(), spawns, parking, zip(road_border_index.segments, road_border_index.segment_border_keys),
         map_obstacle_positions,
@@ -1249,7 +1291,10 @@ def get_native_geometry():
              length_margin=SPAWN_SAFETY_LENGTH_MARGIN, clearance=SPAWN_BORDER_CLEARANCE,
              parking_max_length=SPAWN_VEHICLE_LENGTH, parking_overhang=PARKED_MIN_OVERHANG,
              parking_gap=PARKED_MAX_BORDER_GAP, obstacle_max_area=OBSTACLE_MAX_AREA,
-             pedestrians_per_route=PEDESTRIANS_PER_ROUTE),
+             pedestrians_per_route=PEDESTRIANS_PER_ROUTE,
+             waiting_pedestrians=round(len(crosswalk_spawns) * WAITING_CROSSWALK_FRACTION),
+             waiting_setback=WAITING_CROSSWALK_SETBACK),
+        crosswalk_spawns,
     )
     return _native_geometry
 
@@ -1308,11 +1353,10 @@ def save_map_pdf(map_tuple, path="generated_map.pdf"):
         if ent.array_size < 1 or not ent.traj_valid[0]:
             continue
         x, y = -ent.traj_x[0], -ent.traj_y[0]
-        # Pedestrians and scooters are expert actors with cached trajectories;
-        # parked vehicles have a single stored pose, like controlled vehicles.
+        # Waiting walkers have a single pose, like parked vehicles.
         if ent.mark_as_expert and ent.height < 1. and ent.width * ent.length <= OBSTACLE_MAX_AREA:
             obstacles.append((x, y))
-        elif ent.mark_as_expert and ent.array_size > 1:
+        elif ent.mark_as_expert and (ent.array_size > 1 or ent.length < 1.):
             (scooters if ent.length > 1. else pedestrians).append((x, y))
         else:
             footprints = stationary if ent.mark_as_expert else vehicles

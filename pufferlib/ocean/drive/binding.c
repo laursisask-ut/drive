@@ -3,6 +3,7 @@
 
 static PyObject* vec_active_agent_positions(PyObject* self, PyObject* args);
 static PyObject* make_static_road_map(PyObject* self, PyObject* args);
+static PyObject* unique_crosswalk_areas(PyObject* self, PyObject* args);
 
 #define Env Drive
 #define MY_SHARED
@@ -11,7 +12,9 @@ static PyObject* make_static_road_map(PyObject* self, PyObject* args);
     {"vec_active_agent_positions", vec_active_agent_positions, METH_VARARGS, \
      "Return world XY positions, environment indices, and entity indices for active agents"}, \
     {"create_static_road_map", make_static_road_map, METH_VARARGS, \
-     "Take ownership of a StaticRoadEntity array and build a reusable road map"}
+     "Take ownership of a StaticRoadEntity array and build a reusable road map"}, \
+    {"unique_crosswalk_areas", unique_crosswalk_areas, METH_VARARGS, \
+     "Return the priority crosswalk count and area indices for XY points or setback segments (-1 if unsuitable)"}
 #include "../env_binding.h"
 
 #define STATIC_ROAD_MAP_CAPSULE "puffer_drive.StaticRoadMap"
@@ -45,6 +48,74 @@ static PyObject* make_static_road_map(PyObject* self, PyObject* args) {
     PyObject* capsule = PyCapsule_New(map, STATIC_ROAD_MAP_CAPSULE, destroy_static_road_map_capsule);
     if (!capsule) release_static_road_map(map);
     return capsule;
+}
+
+// A waiting position may move along this entire segment between generated maps.
+// Keep entrances where crossing the padding leaves exactly one area and stays clear of its neighbors.
+static int crosswalk_setback_area(const PriorityTracker* tracker, const float* segment, double start_setback) {
+    double x = segment[0], y = segment[1], ex = segment[2], ey = segment[3];
+    double length = hypot(ex-x, ey-y);
+    if (!(length > 0)) return -1;
+    int area = -1;
+    for (int i = crosswalk_first_candidate(tracker, fmin(x, ex)); i < tracker->crosswalk_count; i++) {
+        const PriorityShape* shape = &tracker->crosswalks[i].shape;
+        if (shape->xmin > fmax(x, ex)) break;
+        double enter, leave;
+        if (!crosswalk_clip(shape, x, y, ex, ey, 0, &enter, &leave)) continue;
+        // Allow millimetre-level rounding of the road and segment coordinates to float32.
+        if (area >= 0 || enter > 0 || fabs(start_setback + leave*length - CROSSWALK_PADDING) > 0.001)
+            return -1;
+        if (leave < 1 && crosswalk_clip(shape, x, y, ex, ey, nextafter(leave, INFINITY), &enter, &leave))
+            return -1;
+        area = i;
+    }
+    return area;
+}
+
+static PyObject* unique_crosswalk_areas(PyObject* self, PyObject* args) {
+    PyObject *capsule, *points;
+    double start_setback = 0;
+    if (!PyArg_ParseTuple(args, "OO|d", &capsule, &points, &start_setback)) return NULL;
+    int segments = PyTuple_Size(args) == 3;
+    StaticRoadMap* map = PyCapsule_GetPointer(capsule, STATIC_ROAD_MAP_CAPSULE);
+    if (!map) return NULL;
+    PyArrayObject* xy = (PyArrayObject*)PyArray_FROM_OTF(points, NPY_FLOAT32, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST);
+    if (!xy) return NULL;
+    if (PyArray_NDIM(xy) != 2 || PyArray_DIM(xy, 1) != (segments ? 4 : 2)) {
+        Py_DECREF(xy);
+        PyErr_SetString(PyExc_ValueError, segments ? "Expected (n, 4) segment start/end XY with a signed starting setback"
+                                                  : "Expected an (n, 2) array of simulator XY coordinates");
+        return NULL;
+    }
+    npy_intp n = PyArray_DIM(xy, 0);
+    PyObject* indices = PyArray_SimpleNew(1, &n, NPY_INT);
+    if (!indices) { Py_DECREF(xy); return NULL; }
+    Drive env = {.static_road_entities = map->entities, .num_roads = map->num_roads};
+    env.priority_tracker = calloc(1, sizeof(PriorityTracker));
+    if (!env.priority_tracker) { Py_DECREF(xy); Py_DECREF(indices); return PyErr_NoMemory(); }
+    PriorityTracker* tracker = env.priority_tracker;
+    crosswalk_load_shapes(&env, tracker);
+    int count = tracker->crosswalk_count;
+    const float* coords = PyArray_DATA(xy);
+    int* ids = PyArray_DATA((PyArrayObject*)indices);
+    for (npy_intp p = 0; p < n; p++) {
+        if (segments) {
+            ids[p] = crosswalk_setback_area(tracker, coords + 4*p, start_setback);
+            continue;
+        }
+        float x = coords[2*p], y = coords[2*p+1];
+        ids[p] = -1;
+        for (int i = crosswalk_first_candidate(tracker, x); i < count; i++) {
+            const PriorityShape* shape = &tracker->crosswalks[i].shape;
+            if (shape->xmin > x) break;
+            if (!priority_inside(shape, x, y)) continue;
+            if (ids[p] >= 0) { ids[p] = -1; break; }
+            ids[p] = i;
+        }
+    }
+    free_priority_tracker(&env);
+    Py_DECREF(xy);
+    return Py_BuildValue("iN", count, indices);
 }
 
 static PyObject* vec_active_agent_positions(PyObject* self, PyObject* args) {
