@@ -3428,7 +3428,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         }
 
         float comfort_reward = -agent->comfort_reward_coefficient *
-            (longitudinal_multiplier + lateral_multiplier + switch_violations);
+            (longitudinal_multiplier + lateral_multiplier + 0.1f * switch_violations);
         env->rewards[action_idx] += comfort_reward;
         record_reward_component(env, action_idx, REWARD_COMPONENT_COMFORT, comfort_reward);
     } else {
