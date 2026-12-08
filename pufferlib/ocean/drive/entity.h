@@ -108,6 +108,8 @@ struct Entity {
     // Ring of pre-action states and normalized commands selected by the policy.
     int ego_history_head;
     float ego_history[EGO_HISTORY_CAPACITY][7];
+    int last_acceleration_class_change_step;
+    int last_steering_class_change_step;
 
     HiddenVehicle hidden_vehicles[MAX_HIDDEN_VEHICLES];
     int hidden_vehicles_update_step; // Last sampled timestep + 1; zero means never.
