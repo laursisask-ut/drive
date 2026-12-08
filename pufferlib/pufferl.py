@@ -310,7 +310,7 @@ class PuffeRL:
                 eps=config["adam_eps"],
             )
         elif config["optimizer"] == "muon":
-            from heavyball import ForeachMuon
+            from pufferlib.fast_muon import FastMuon as ForeachMuon
 
             warnings.filterwarnings(action="ignore", category=UserWarning, module=r"heavyball.*")
             import heavyball.utils
@@ -572,11 +572,9 @@ class PuffeRL:
             if sample_size == 0:
                 num_minibatches = 0
 
-        for mb in range(num_minibatches):
-            profile("train_misc", epoch, nest=True)
-
-            shape = self.values.shape
-            advantages = torch.zeros(shape, device=device)
+        def draw_minibatch():
+            """Advantages and one prioritized feed-forward minibatch from the current values/ratios."""
+            advantages = torch.zeros(self.values.shape, device=device)
             advantages = compute_puff_advantage(
                 self.values,
                 self.rewards,
@@ -589,6 +587,52 @@ class PuffeRL:
                 config["vtrace_rho_clip"],
                 config["vtrace_c_clip"],
             )
+            flat_count = self.values.numel()
+            adv = advantages.abs().reshape(-1)
+            prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
+            prio_weights.add_(1e-6).masked_fill_(invalid_rows, 0)
+            idx = pufferlib.pytorch.sample_priority_indices(prio_weights, sample_size)
+            sampled_probs = prio_weights[idx] / prio_weights.sum()
+            mb_prio = (valid_count * sampled_probs) ** -anneal_beta
+            mb_obs = self.observations.reshape(flat_count, *self.observations.shape[2:])[idx]
+            mb_actions = self.actions.reshape(flat_count, *self.actions.shape[2:])[idx]
+            mb_logprobs = self.logprobs.reshape(flat_count)[idx]
+            mb_values = self.values.reshape(flat_count)[idx]
+            mb_returns = advantages.reshape(flat_count)[idx] + mb_values
+            mb_advantages = advantages.reshape(flat_count)[idx]
+            return advantages, idx, mb_prio, mb_obs, mb_actions, mb_logprobs, mb_values, mb_returns, mb_advantages
+
+        # The next minibatch depends only on values/ratios already written, not on the weights, so on
+        # CUDA it is drawn while the CPU runs the optimizer step (same operations, same RNG order).
+        overlap_draw = (not config["use_rnn"] and str(device).startswith("cuda")
+                        and self.accumulate_minibatches == 1 and not torch.distributed.is_initialized())
+        grad_norm_host = torch.empty(1, pin_memory=True) if overlap_draw else None
+        drawn = None
+
+        for mb in range(num_minibatches):
+            profile("train_misc", epoch, nest=True)
+
+            if not config["use_rnn"]:
+                if drawn is None:
+                    drawn = draw_minibatch()
+                (advantages, idx, mb_prio, mb_obs, mb_actions, mb_logprobs, mb_values, mb_returns,
+                 mb_advantages) = drawn
+                drawn = None
+            else:
+                shape = self.values.shape
+                advantages = torch.zeros(shape, device=device)
+                advantages = compute_puff_advantage(
+                    self.values,
+                    self.rewards,
+                    self.terminals,
+                    self.truncations,
+                    self.ratio,
+                    advantages,
+                    config["gamma"],
+                    config["gae_lambda"],
+                    config["vtrace_rho_clip"],
+                    config["vtrace_c_clip"],
+                )
 
             profile("train_copy", epoch)
             if config["use_rnn"]:
@@ -605,20 +649,6 @@ class PuffeRL:
                 mb_values = self.values[idx]
                 mb_returns = advantages[idx] + mb_values
                 mb_advantages = advantages[idx]
-            else:
-                flat_count = self.values.numel()
-                adv = advantages.abs().reshape(-1)
-                prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
-                prio_weights.add_(1e-6).masked_fill_(invalid_rows, 0)
-                idx = pufferlib.pytorch.sample_priority_indices(prio_weights, sample_size)
-                sampled_probs = prio_weights[idx] / prio_weights.sum()
-                mb_prio = (valid_count * sampled_probs) ** -anneal_beta
-                mb_obs = self.observations.reshape(flat_count, *self.observations.shape[2:])[idx]
-                mb_actions = self.actions.reshape(flat_count, *self.actions.shape[2:])[idx]
-                mb_logprobs = self.logprobs.reshape(flat_count)[idx]
-                mb_values = self.values.reshape(flat_count)[idx]
-                mb_returns = advantages.reshape(flat_count)[idx] + mb_values
-                mb_advantages = advantages.reshape(flat_count)[idx]
 
             profile("train_forward", epoch)
             if not config["use_rnn"]:
@@ -733,7 +763,15 @@ class PuffeRL:
             loss.backward()
             if (mb + 1) % self.accumulate_minibatches == 0:
                 grad_norm = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), config["max_grad_norm"])
-                grad_norm = grad_norm.item()
+                if overlap_draw and mb + 1 < num_minibatches:
+                    grad_norm_host.copy_(grad_norm.reshape(1), non_blocking=True)
+                    clipped = torch.cuda.Event()
+                    clipped.record()
+                    drawn = draw_minibatch()
+                    clipped.synchronize()
+                    grad_norm = grad_norm_host.item()
+                else:
+                    grad_norm = grad_norm.item()
                 losses["grad_norm"] += grad_norm
                 grad_norm_steps += 1
                 if np.isfinite(grad_norm):

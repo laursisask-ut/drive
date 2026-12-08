@@ -57,6 +57,72 @@ __global__ void puff_advantage_kernel(float* values, float* rewards,
         importance + offset, advantages + offset, gamma, lambda, rho_clip, c_clip, horizon);
 }
 
+// Same recurrence as puff_advantage_row_cuda, one thread per row, but on a tile of rows staged in
+// shared memory. Rows are 4*horizon bytes apart, so per-thread row walks touch a different cache
+// line for every load; here the block copies its contiguous tile with coalesced accesses instead.
+// The tile is stored step-major (tile[t*TILE_ROWS + row]) so the row threads never share a bank.
+#define PUFF_TILE_ROWS 32
+#define PUFF_TILE_THREADS 128
+#define PUFF_TILE_MAX_HORIZON 64
+
+__global__ void puff_advantage_tile_kernel(const float* values, const float* rewards,
+        const float* dones, const float* truncations, const float* importance, float* advantages, float gamma,
+        float lambda, float rho_clip, float c_clip, int num_steps, int horizon) {
+    extern __shared__ float tile[];
+    const int plane = PUFF_TILE_ROWS*horizon;
+    float* v = tile;
+    float* r = v + plane;
+    float* d = r + plane;
+    float* tr = d + plane;
+    float* imp = tr + plane;
+    float* adv = imp + plane;
+
+    const int row0 = blockIdx.x*PUFF_TILE_ROWS;
+    const int rows = min(PUFF_TILE_ROWS, num_steps - row0);
+    const int count = rows*horizon;
+    const long long base = (long long)row0*horizon;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int s = (i % horizon)*PUFF_TILE_ROWS + i/horizon;
+        v[s] = values[base + i];
+        r[s] = rewards[base + i];
+        d[s] = dones[base + i];
+        tr[s] = truncations[base + i];
+        imp[s] = importance[base + i];
+    }
+    __syncthreads();
+
+    if (threadIdx.x < rows) {
+        const int row = threadIdx.x;
+        float lastpufferlam = 0;
+        for (int t = horizon-2; t >= 0; t--) {
+            const int s = t*PUFF_TILE_ROWS + row;
+            const int s_next = s + PUFF_TILE_ROWS;
+            if (d[s] || tr[s]) {
+                lastpufferlam = 0;
+                adv[s] = 0;
+                continue;
+            }
+
+            float nextnonterminal = 1.0 - d[s_next];
+            float nextcontiguous = 1.0 - fminf(d[s_next] + tr[s_next], 1.0f);
+            float rho_t = fminf(imp[s], rho_clip);
+            float c_t = fminf(imp[s], c_clip);
+            float delta = rho_t*(r[s_next] + gamma*v[s_next]*nextnonterminal - v[s]);
+            lastpufferlam = delta + gamma*lambda*c_t*lastpufferlam*nextcontiguous;
+            adv[s] = lastpufferlam;
+        }
+    }
+    __syncthreads();
+
+    // As in the row kernel, the last step of every row is left untouched.
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int t = i % horizon;
+        if (t < horizon-1) {
+            advantages[base + i] = adv[t*PUFF_TILE_ROWS + i/horizon];
+        }
+    }
+}
+
 void compute_puff_advantage_cuda(torch::Tensor values, torch::Tensor rewards,
         torch::Tensor dones, torch::Tensor truncations, torch::Tensor importance, torch::Tensor advantages,
         double gamma, double lambda, double rho_clip, double c_clip) {
@@ -65,23 +131,42 @@ void compute_puff_advantage_cuda(torch::Tensor values, torch::Tensor rewards,
     vtrace_check_cuda(values, rewards, dones, truncations, importance, advantages, num_steps, horizon);
     TORCH_CHECK(values.is_cuda(), "All tensors must be on GPU");
 
-    int threads_per_block = 256;
-    int blocks = (num_steps + threads_per_block - 1) / threads_per_block;
+    if (horizon <= PUFF_TILE_MAX_HORIZON) {
+        int blocks = (num_steps + PUFF_TILE_ROWS - 1) / PUFF_TILE_ROWS;
+        size_t tile_bytes = 6*PUFF_TILE_ROWS*horizon*sizeof(float);
+        puff_advantage_tile_kernel<<<blocks, PUFF_TILE_THREADS, tile_bytes>>>(
+            values.data_ptr<float>(),
+            rewards.data_ptr<float>(),
+            dones.data_ptr<float>(),
+            truncations.data_ptr<float>(),
+            importance.data_ptr<float>(),
+            advantages.data_ptr<float>(),
+            gamma,
+            lambda,
+            rho_clip,
+            c_clip,
+            num_steps,
+            horizon
+        );
+    } else {
+        int threads_per_block = 256;
+        int blocks = (num_steps + threads_per_block - 1) / threads_per_block;
 
-    puff_advantage_kernel<<<blocks, threads_per_block>>>(
-        values.data_ptr<float>(),
-        rewards.data_ptr<float>(),
-        dones.data_ptr<float>(),
-        truncations.data_ptr<float>(),
-        importance.data_ptr<float>(),
-        advantages.data_ptr<float>(),
-        gamma,
-        lambda,
-        rho_clip,
-        c_clip,
-        num_steps,
-        horizon
-    );
+        puff_advantage_kernel<<<blocks, threads_per_block>>>(
+            values.data_ptr<float>(),
+            rewards.data_ptr<float>(),
+            dones.data_ptr<float>(),
+            truncations.data_ptr<float>(),
+            importance.data_ptr<float>(),
+            advantages.data_ptr<float>(),
+            gamma,
+            lambda,
+            rho_clip,
+            c_clip,
+            num_steps,
+            horizon
+        );
+    }
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

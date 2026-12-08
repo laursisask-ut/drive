@@ -53,6 +53,8 @@ def packed_forward(model, observations, cu, maps, vehicles, total):
     from pufferlib.ocean.drive.wayformer_embed import embed
     from pufferlib.ocean.drive.wayformer_mlp import fused_ln_mlp
     from pufferlib.ocean.drive.wayformer_pool import attn_pool
+    from pufferlib.ocean.drive.wayformer_post import out_proj_residual
+    from pufferlib.ocean.drive.wayformer_qkv import ln_qkv
     from pufferlib.ocean.drive.wayformer_varlen_attention import varlen_attention
 
     encoder, decoder = model.encoder, model.decoder
@@ -85,19 +87,11 @@ def packed_forward(model, observations, cu, maps, vehicles, total):
     for block in encoder.blocks:
         attn = block.attn
         heads = attn.num_heads
-        # Fold the LayerNorm affine and the projection bias into the weight:
-        # qkv = [xhat, 1] @ [W * gamma, b + W @ beta]^T. Parameter gradients
-        # follow from autograd on these small tensors, so no [T, C] reduction
-        # for the bias or the affine parameters is needed.
-        ln = block.layer_norm1
-        xhat = F.layer_norm(x, (width,), None, None, ln.eps).to(torch.bfloat16)
-        xhat = torch.cat([xhat, xhat.new_ones(total, 16)], dim=-1)
-        w = attn.in_proj_weight.float()
-        folded = torch.cat([w * ln.weight.float(), (attn.in_proj_bias.float() + w @ ln.bias.float())[:, None],
-                            w.new_zeros(w.size(0), 15)], dim=-1)
-        qkv = F.linear(xhat, folded)
+        # LayerNorm and the q/k/v projection run as one kernel (affine folded into the weight).
+        qkv, stream = ln_qkv(x, block.layer_norm1.weight, block.layer_norm1.bias, attn.in_proj_weight,
+                             attn.in_proj_bias)
         o = varlen_attention(qkv.reshape(total, 3, heads, width // heads), bias, cu, MAX_TOKENS)
-        x = x + F.linear(o.reshape(total, width), attn.out_proj.weight, attn.out_proj.bias)
+        x = out_proj_residual(x, o.reshape(total, width), attn.out_proj.weight, attn.out_proj.bias, stream)
         x = fused_ln_mlp(x, block.layer_norm2.weight, block.layer_norm2.bias, block.mlp[0].weight, block.mlp[0].bias,
                          block.mlp[2].weight, block.mlp[2].bias)
     # encoder.final_norm (no affine) is applied inside attn_pool.
@@ -159,6 +153,7 @@ def supported(model, observations):
         and all(block.attn.num_heads == 4 and block.attn.dropout == 0 for block in blocks)
         and model.encoder.final_norm.weight is None
         and model.encoder.final_norm.eps == 1e-5
+        and all(block.layer_norm1.eps == 1e-5 for block in model.encoder.blocks)
         # The fused LayerNorm + MLP kernels are specialized for 128 -> 512 -> 128 with ReLU.
         and all(
             block.layer_norm2.eps == 1e-5

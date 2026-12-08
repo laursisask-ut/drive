@@ -57,6 +57,25 @@ def _(x, w1f, b1f, w2, b2):
     return torch.empty_like(x), torch.empty_like(x), x.new_empty(T, dtype=torch.float32)
 
 
+@torch.library.custom_op("puffer_wayformer::fused_mlp_infer", mutates_args=())
+def _infer_op(x: torch.Tensor, w1f: torch.Tensor, b1f: torch.Tensor, w2: torch.Tensor, b2: torch.Tensor) -> torch.Tensor:
+    """Same forward kernel without the xhat save that only the backward pass reads."""
+    T = x.shape[0]
+    if T == 0:
+        return torch.empty_like(x)
+    w1b = w1f.to(torch.bfloat16).contiguous()
+    w2b = w2.to(torch.bfloat16).contiguous()
+    b1 = b1f.float().contiguous()
+    b2f = b2.float().contiguous()
+    return _k_fwd.fwd(x, b1, b1, w1b, b1, w2b, b2f, AFFINE=False, SAVE_XH=False,
+                      nprog=min(triton_cdiv(T, 256), _nsm(x.device)))[0]
+
+
+@_infer_op.register_fake
+def _(x, w1f, b1f, w2, b2):
+    return torch.empty_like(x)
+
+
 @torch.library.custom_op("puffer_wayformer::fused_mlp_bwd", mutates_args=())
 def _bwd_op(dy: torch.Tensor, xh: torch.Tensor, rstd: torch.Tensor, w1f: torch.Tensor,
             b1f: torch.Tensor, w2: torch.Tensor
@@ -119,5 +138,8 @@ def fused_ln_mlp(x, ln_weight, ln_bias, w1, b1, w2, b2):
         w1f = w1_ * ln_weight.float()[None, :]
         b1f = b1.float() + w1_ @ ln_bias.float()
         x2 = x.reshape(-1, D).to(torch.bfloat16).contiguous()
-        y, _, _ = torch.ops.puffer_wayformer.fused_mlp_fwd(x2, w1f, b1f, w2.float(), b2.float())
+        if torch.is_grad_enabled():
+            y, _, _ = torch.ops.puffer_wayformer.fused_mlp_fwd(x2, w1f, b1f, w2.float(), b2.float())
+        else:
+            y = torch.ops.puffer_wayformer.fused_mlp_infer(x2, w1f, b1f, w2.float(), b2.float())
     return y.reshape(shape)

@@ -24,20 +24,20 @@ def _worker(pipe, core, env_kwargs, seed, arrays, shapes):
         torch.set_num_threads(1)
         random.seed(seed)
         np.random.seed(seed)
-        slot = pipe.recv()
-        pinned = torch.empty(slot.shape, dtype=torch.float32, pin_memory=True)
-        staging = torch.empty_like(slot, dtype=torch.float32)
-        stream = torch.cuda.Stream(device=slot.device)
+        staging = pipe.recv()
+        pinned = torch.empty(staging.shape, dtype=torch.float32, pin_memory=True)
+        stream = torch.cuda.Stream(device=staging.device)
         buf = {key: np.frombuffer(arrays[key], dtype=dtype).reshape(shape)
                for key, (shape, dtype) in shapes.items()}
-        buf.update(observations=pinned.numpy(), masks=np.ones(slot.shape[0], dtype=bool))
+        buf.update(observations=pinned.numpy(), masks=np.ones(staging.shape[0], dtype=bool))
         env = Drive(**env_kwargs, buf=buf, seed=seed)
         _, info = env.reset(seed=seed)
         generation = 0
         while True:
+            # Upload only. A kernel launched from this process would make the GPU switch away from
+            # the learner's context, so the learner casts the staged float32 rows to BF16 itself.
             with torch.cuda.stream(stream):
                 staging.copy_(pinned, non_blocking=True)
-                slot.copy_(staging)
             stream.synchronize()
             pipe.send((generation, info))
             if pipe.recv() == "close":
@@ -81,6 +81,9 @@ class CudaDriveRollout:
         self.ready = {}
         self.generation = [0] * self.workers
         self.offset = [0] * self.workers
+        self.learner_cpus = None
+        self.park_cpu = {}
+        self.parked = None
 
     def async_reset(self, seed):
         ctx = mp.get_context("forkserver")
@@ -93,10 +96,32 @@ class CudaDriveRollout:
         cores = list(physical.values())
         if len(cores) < self.workers:
             raise ValueError(f"Need {self.workers} CPUs; affinity contains {len(cores)}")
-        os.sched_setaffinity(0, cores)
+        # Each worker owns one hardware thread of its core. The learner thread launches every GPU
+        # kernel, so it must not share a core with a stepping env: it takes the workers' SMT siblings
+        # when the allocation holds them, and during collection parks on the core of a waiting worker.
+        allowed = set(os.sched_getaffinity(0))
+        self.park_cpu = {}
+        for w, cpu in enumerate(cores[:self.workers]):
+            siblings = set()
+            text = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+            for part in text.split(","):
+                lo, _, hi = part.partition("-")
+                siblings.update(range(int(lo), int(hi or lo) + 1))
+            siblings.discard(cpu)
+            self.park_cpu[w] = min(siblings) if siblings else cpu
+        spare = set(self.park_cpu.values()) - set(cores[:self.workers])
+        try:
+            os.sched_setaffinity(0, spare or cores)
+        except OSError:
+            # The siblings are outside this task's cpuset: share the workers' threads as before.
+            os.sched_setaffinity(0, cores)
+            self.park_cpu = {w: cpu for w, cpu in enumerate(cores[:self.workers])}
+        self.learner_cpus = os.sched_getaffinity(0)
         d, = self.single_observation_space.shape
         self.slots = torch.empty((self.all_units, self.unit, d), device="cuda", dtype=torch.bfloat16)
         self.inputs = torch.empty_like(self.slots[:self.batch_units])
+        self.staging = torch.empty((self.workers, self.n, d), device="cuda", dtype=torch.float32)
+        self.worker_slots = self.slots.view(self.workers, self.n, d)
         shapes = {"rewards": ((self.n,), np.float32), "terminals": ((self.n,), np.bool_),
                   "truncations": ((self.n,), np.bool_), "actions": ((self.n, *self.single_action_space.shape), np.int32)}
         self.host = {key: [] for key in shapes}
@@ -114,9 +139,10 @@ class CudaDriveRollout:
                 self.processes.append(proc)
             self.worker_for = {c: w for w, c in enumerate(self.connections)}
             for w, c in enumerate(self.connections):
-                c.send(self.slots.view(self.workers, self.n, d)[w])
+                c.send(self.staging[w])
             print(f"Drive CUDA rollout: {self.workers} workers x {self.n // agents_per_generated_map} maps x "
-                  f"{agents_per_generated_map} agents, forward batch {self.agents_per_batch}, worker H2D", flush=True)
+                  f"{agents_per_generated_map} agents, forward batch {self.agents_per_batch}, worker H2D, "
+                  f"learner on {len(self.learner_cpus)} {'spare' if spare else 'shared'} CPUs", flush=True)
         except BaseException:
             self.close()
             raise
@@ -135,6 +161,29 @@ class CudaDriveRollout:
             if generation != self.generation[w]:
                 raise RuntimeError(f"Unexpected generation {generation} from Drive worker {w}")
             self.ready[w] = info
+            # The worker does not touch its staging rows again until it is sent the next actions.
+            self.worker_slots[w].copy_(self.staging[w])
+
+    def _park(self, leaving=()):
+        """Pin the learner thread to the core of the waiting worker that will be stepped last."""
+        if self.parked is not None and self.parked not in leaving:
+            return
+        for w in reversed(self.ready):
+            if w not in leaving:
+                try:
+                    os.sched_setaffinity(0, {self.park_cpu[w]})
+                    self.parked = w
+                except OSError:
+                    pass
+                return
+
+    def _unpark(self):
+        if self.parked is not None:
+            self.parked = None
+            try:
+                os.sched_setaffinity(0, self.learner_cpus)
+            except OSError:
+                pass
 
     def _take(self, generation, units):
         while True:
@@ -207,6 +256,7 @@ class CudaDriveRollout:
             actions = action.cpu().numpy()
             cursor = 0
             profile("eval_misc", epoch)
+            self._park([w for w, a, n in spans if self.offset[w] + n == self.units_per_worker])
             for w, a, n in spans:
                 end = cursor + n * self.unit
                 self.host["actions"][w][a*self.unit:(a+n)*self.unit] = actions[cursor:end]
@@ -221,6 +271,7 @@ class CudaDriveRollout:
                     self.connections[w].send("step")
             learner.global_step += count * self.unit
             position += count
+        self._unpark()
         if any(self.offset) or any(g != start + horizon for g in self.generation):
             raise RuntimeError("Incomplete Drive trajectory")
         profile.end()
