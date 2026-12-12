@@ -24,7 +24,7 @@ typedef enum { PRIORITY_CORRIDOR, PRIORITY_EXIT_ORDER, PRIORITY_LEFT_TURN_CORRID
 
 typedef struct {
     int actor, slot, gate, role;
-    int penalized;
+    float charged_scale; // Largest fraction of the coefficient charged during this junction visit.
     int waiting_at_stop_line; // Recheck a suppressed overlap before projecting other vehicles again.
     double entered, exited; // Fractions of this step. A continuing visit entered before zero.
     int on_ring, joined_ring; // First circulating tick during this visit, or INT_MAX.
@@ -237,12 +237,20 @@ static PriorityVisit* priority_add_visit(PriorityAreaState* area) {
 #include "priority_paths.h"
 #include "priority_stop_line.h"
 
-static void priority_apply_penalty(Drive* env, int actor, int slot, float scale) {
+static void priority_apply_penalty(Drive* env, int actor, int slot, float scale, bool new_violation) {
     const Entity* vehicle = &env->entities[actor];
     float penalty = -vehicle->priority_violation_reward_coefficient * scale;
     env->rewards[slot] += penalty;
     record_reward_component(env, slot, REWARD_COMPONENT_PRIORITY_VIOLATION, penalty);
-    env->logs[slot].priority_violation_count += 1;
+    if (new_violation) env->logs[slot].priority_violation_count += 1;
+}
+
+// Corridor overlaps and exit order share one penalty and one violation per visit.
+static void priority_raise_visit_penalty(Drive* env, PriorityVisit* visit, float scale) {
+    if (scale <= visit->charged_scale) return;
+    priority_apply_penalty(env, visit->actor, visit->slot, scale - visit->charged_scale,
+                           visit->charged_scale == 0.0f);
+    visit->charged_scale = scale;
 }
 
 // Slide the other actor along the span. The boxes touch when their
@@ -480,7 +488,7 @@ static void priority_check_overlaps(Drive* env, int idx, ActorObservationGrid* g
         PriorityVisit* visit = &area->visits[i];
         if (isfinite(visit->exited)) continue;
         if (!priority_checks_corridor(env, &priority_shapes[idx], visit)) continue;
-        if (visit->penalized && !blockers) continue;
+        if (visit->charged_scale >= 1.0f && !blockers) continue;
         const Entity* ego = &env->entities[visit->actor];
         int checked_stop_line = visit->waiting_at_stop_line;
         if (checked_stop_line) {
@@ -509,10 +517,7 @@ static void priority_check_overlaps(Drive* env, int idx, ActorObservationGrid* g
             max_scale = fmaxf(max_scale, scale);
             if (!blockers && max_scale == 1.0f) break;
         }
-        if (!visit->penalized && max_scale > 0.0f) {
-            priority_apply_penalty(env, visit->actor, visit->slot, max_scale);
-            visit->penalized = 1;
-        }
+        priority_raise_visit_penalty(env, visit, max_scale);
     }
 }
 
@@ -548,7 +553,8 @@ static void update_priority_tracker(Drive* env, int reset, ActorObservationGrid*
                 priority_check_overlaps(env, idx, grid);
                 for (int i = 0; i < area->count; i++) {
                     PriorityVisit* ego = &area->visits[i];
-                    if (ego->entered >= 0 && !ego->penalized && (ego->role == PRIORITY_YIELD || ego->role == PRIORITY_RIGHT))
+                    if (ego->entered >= 0 && ego->charged_scale < 1.0f &&
+                        (ego->role == PRIORITY_YIELD || ego->role == PRIORITY_RIGHT))
                         priority_accrue_debts(env, idx, ego, grid, max_approach);
                 }
                 int kept = 0;

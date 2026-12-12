@@ -106,7 +106,8 @@ static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt) {
     const PriorityVisit* other = priority_find_visit(area, debt->blocker);
     const Entity* car = &env->entities[debt->debtor];
     const Entity* blocker = &env->entities[debt->blocker];
-    if (!ego || ego->penalized || ego->exited < 0 || !blocker->active_agent || !priority_valid_vehicle(blocker)) return 0;
+    if (!ego || ego->charged_scale >= 1.0f || ego->exited < 0 ||
+        !blocker->active_agent || !priority_valid_vehicle(blocker)) return 0;
     double at = fmin(ego->exited, 1);
     Entity blocker_pose = priority_pose_at(blocker, at);
     if (!priority_debt_precedes(shape, ego, other, &blocker_pose, at)) return 0;
@@ -126,10 +127,7 @@ static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt) {
         }
     }
     if (isinf(ego->exited)) return 1;
-    if (!priority_before_stop_line(env, ego, car)) {
-        priority_apply_penalty(env, ego->actor, ego->slot, 1.0f);
-        ego->penalized = 1;
-    }
+    if (!priority_before_stop_line(env, ego, car)) priority_raise_visit_penalty(env, ego, 1.0f);
     return 0;
 }
 

@@ -69,7 +69,7 @@ static void crosswalk_check_waiting_entries(Drive* env) {
             double start = 0, enter, leave;
             while (crosswalk_clip(&area->shape, prev_front_x, prev_front_y, front_x, front_y, start, &enter, &leave)) {
                 if (enter > 0 && leave > enter && (start > 0 || !priority_inside(&area->shape, prev_front_x, prev_front_y)))
-                    priority_apply_penalty(env, actor, slot, penalty_scale);
+                    priority_apply_penalty(env, actor, slot, penalty_scale, true);
                 if (leave >= 1) break;
                 start = nextafter(leave, INFINITY);
             }
@@ -204,7 +204,7 @@ static void crosswalk_check_corridors(Drive* env, ActorObservationGrid* grid) {
                 if (scale == 1 && !tracker->corridor_blockers) break;
             }
             if (scale <= 0) continue;
-            if (!charged) priority_apply_penalty(env, actor, slot, scale);
+            if (!charged) priority_apply_penalty(env, actor, slot, scale, true);
             if (!area->charged_step) {
                 area->charged_step = calloc(env->active_agent_count, sizeof(*area->charged_step));
                 if (!area->charged_step) abort();

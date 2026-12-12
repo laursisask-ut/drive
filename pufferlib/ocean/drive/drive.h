@@ -4734,6 +4734,7 @@ const Color LIGHTGREEN = (Color){152, 255, 152, 255};
 typedef struct AgentLabel {
     Vector2 screen_pos;
     float speed_kph;
+    int agent_index;  // Observation row, independent of the order actors are drawn.
     bool visible;
 } AgentLabel;
 
@@ -4816,6 +4817,7 @@ struct Client {
     Camera3D camera;
     Model cars[6];
     int car_assignments[MAX_AGENTS];  // To keep car model assignments consistent per vehicle
+    const Color* agent_colors;  // Optional top-down colors, indexed by observation row.
     uint8_t* priority_highlights;  // Optional top-down overlay, indexed by actor ID.
     Vector3 default_camera_position;
     Vector3 default_camera_target;
@@ -5378,6 +5380,8 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
             // Save current transform
             if(mode==1){
                 int highlight = client->priority_highlights ? client->priority_highlights[i] : HIGHLIGHT_NONE;
+                bool colored_agent = is_active_agent && client->agent_colors;
+                if (colored_agent) position.z += .1f; // Above the road markings.
                 if (is_expert && highlight == HIGHLIGHT_PRIORITY_CONFLICT) position.z += .1f; // Above crossing markings.
                 float cos_heading = env->entities[i].heading_x;
                 float sin_heading = env->entities[i].heading_y;
@@ -5425,6 +5429,12 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
                 Color car_color = GRAY;              // default for static
                 if (is_expert) car_color = GOLD;      // expert replay
                 if (is_active_agent) car_color = BLUE; // policy-controlled
+                if (colored_agent) {
+                    // Keep the body identifiable when a status overrides the outline.
+                    car_color = client->agent_colors[agent_index];
+                    DrawTriangle3D(corners[0], corners[2], corners[1], car_color);
+                    DrawTriangle3D(corners[0], corners[3], corners[2], car_color);
+                }
                 if (is_active_agent && env->entities[i].collision_state > 0) car_color = RED;
                 if (highlight == HIGHLIGHT_MAIN_ROAD_APPROACH) car_color = GREEN;
                 if (highlight == HIGHLIGHT_PRIORITY_CONFLICT) {
@@ -5446,8 +5456,10 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
                     position.z
                 };
 
-                DrawLine3D(arrowStart, arrowEnd, car_color);
-                DrawSphere(arrowEnd, 0.2f, car_color);  // arrow tip
+                Color arrow_color = colored_agent && !env->entities[i].collision_state && highlight == HIGHLIGHT_NONE
+                    ? WHITE : car_color;
+                DrawLine3D(arrowStart, arrowEnd, arrow_color);
+                DrawSphere(arrowEnd, 0.2f, arrow_color);  // arrow tip
             }
             else {
                 rlPushMatrix();
@@ -5584,6 +5596,7 @@ void draw_scene(Drive* env, Client* client, int mode, int obs_only, int lasers, 
                                             env->entities[i].vy * env->entities[i].vy);
                     labels[*label_count].screen_pos = screen_pos;
                     labels[*label_count].speed_kph = speed_mps * 3.6f;
+                    labels[*label_count].agent_index = agent_index;
                     labels[*label_count].visible = true;
                     (*label_count)++;
                 }

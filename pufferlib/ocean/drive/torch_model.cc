@@ -705,6 +705,7 @@ struct TorchModel {
     std::vector<int64_t> action_dims;
     DriveRecurrent drive{nullptr};
     Wayformer wayformer{nullptr};
+    torch::Tensor values;
     torch::Tensor waypoint_means;
 };
 
@@ -788,6 +789,7 @@ extern "C" void torch_model_forward(TorchModel* net, float* observations, int* a
     if (net == nullptr) {
         return;
     }
+    net->values = torch::Tensor();
     net->waypoint_means = torch::Tensor();
     if (observations == nullptr || actions == nullptr) {
         return;
@@ -820,11 +822,19 @@ extern "C" void torch_model_forward(TorchModel* net, float* observations, int* a
         if (output.waypoint_means.defined()) {
             net->waypoint_means = output.waypoint_means.to(torch::kCPU).contiguous();
         }
+        net->values = output.value.to(torch::kCPU).contiguous();
     } catch (const c10::Error& e) {
         std::fprintf(stderr, "torch_model_forward failed: %s\n", e.what_without_backtrace());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "torch_model_forward failed: %s\n", e.what());
     }
+}
+
+extern "C" const float* torch_model_values(const TorchModel* net) {
+    if (net == nullptr || !net->values.defined()) {
+        return nullptr;
+    }
+    return net->values.data_ptr<float>();
 }
 
 extern "C" const float* torch_model_waypoint_means(const TorchModel* net) {

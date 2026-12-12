@@ -187,10 +187,71 @@ static void draw_ttc_trajectories(Drive* env) {
     }
 }
 
-void renderTopDownView(Drive* env, Client* client, float map_height, int obs, int lasers, int trajectories, int frame_count, float* path, int log_trajectories, int show_grid, float* reward_log) {
+static const Color agent_blues[] = {
+    { 24, 128, 255, 255}, {137, 228, 255, 255}, { 80,  80, 255, 255},
+    {  0, 184, 235, 255}, {165, 176, 255, 255}, { 40,  86, 185, 255},
+};
+enum { AGENT_BLUE_COUNT = sizeof(agent_blues) / sizeof(agent_blues[0]) };
+
+static int compare_agent_labels(const void* a, const void* b) {
+    return ((const AgentLabel*)a)->agent_index - ((const AgentLabel*)b)->agent_index;
+}
+
+static void draw_right_aligned(const char* text, int right, int y, int size, Color color) {
+    DrawText(text, right - MeasureText(text, size), y, size, color);
+}
+
+// Return the horizontal space occupied by the table for the optional reward graph.
+static int draw_agent_table(AgentLabel* labels, int count, const Color* colors, const float* values) {
+    if (!count) return 0;
+    qsort(labels, count, sizeof(*labels), compare_agent_labels);
+
+    // Integer multiples of raylib's 10 px font keep the text sharp in the video.
+    int scale = (int)Clamp(roundf(fminf(GetScreenWidth(), GetScreenHeight()) / 420), 1, 4);
+    int margin = 6 * scale, width = 124 * scale, row_height = 16 * scale;
+    int size = 10 * scale, padding = 6 * scale;
+    int agent_left = margin + padding, speed_right = margin + 72 * scale, value_right = margin + width - padding;
+    int max_rows = (GetScreenHeight() - 2 * margin) / row_height - 1;
+    if (max_rows < 1) return 0;
+    int rows = count > max_rows ? max_rows - 1 : count;
+    int height = (1 + rows + (count > rows)) * row_height;
+    Color background = {12, 19, 31, 232};
+
+    // Supplement similar shades with the row ID in crowded scenes.
+    if (labels[count - 1].agent_index >= AGENT_BLUE_COUNT) {
+        for (int i = 0; i < rows; i++) {
+            const char* id = TextFormat("%d", labels[i].agent_index);
+            int x = (int)labels[i].screen_pos.x + 12, y = (int)labels[i].screen_pos.y - 28;
+            DrawRectangle(x - 3, y, MeasureText(id, 20) + 6, 20, background);
+            DrawText(id, x, y, 20, WHITE);
+        }
+    }
+
+    Color header = {173, 197, 222, 255};
+    DrawRectangle(margin, margin, width, height, background);
+    int y = margin + (row_height - size) / 2;
+    DrawText("Agent", agent_left, y, size, header);
+    draw_right_aligned("km/h", speed_right, y, size, header);
+    draw_right_aligned("Value", value_right, y, size, header);
+    DrawRectangle(margin, margin + row_height, width, 1, (Color){65, 85, 108, 255});
+
+    for (int i = 0; i < rows; i++) {
+        int agent = labels[i].agent_index;
+        y += row_height;
+        DrawRectangle(agent_left, y + scale, 8 * scale, 8 * scale, colors[agent]);
+        DrawText(TextFormat("%d", agent), agent_left + 12 * scale, y, size, WHITE);
+        draw_right_aligned(TextFormat("%.1f", labels[i].speed_kph), speed_right, y, size, WHITE);
+        const char* value = values && isfinite(values[agent]) ? TextFormat("%.3f", values[agent]) : "-";
+        draw_right_aligned(value, value_right, y, size, WHITE);
+    }
+    if (count > rows) DrawText(TextFormat("+%d more", count - rows), agent_left, y + row_height, size, header);
+    return margin + width;
+}
+
+void renderTopDownView(Drive* env, Client* client, float map_height, int obs, int lasers, int trajectories, int frame_count, float* path, int log_trajectories, int show_grid, float* reward_log, const float* values) {
 
     BeginDrawing();
-    AgentLabel labels[MAX_AGENTS] = {0};
+    AgentLabel labels[MAX_AGENTS];
     int label_count = 0;
 
     // Map coordinates need not be centered on the world origin.
@@ -267,20 +328,12 @@ void renderTopDownView(Drive* env, Client* client, float map_height, int obs, in
     if (show_ttc_trajectories && strcmp(show_ttc_trajectories, "1") == 0)
         draw_ttc_trajectories(env);
     EndMode3D();
-    for(int i = 0; i < label_count; i++) {
-        if(!labels[i].visible) continue;
-        // printf("%f %d %f %f\n", labels[i].speed_kph, i, labels[i].screen_pos.x, labels[i].screen_pos.y);
-        DrawText(
-            TextFormat("%.0f km/h", labels[i].speed_kph),
-            (int)labels[i].screen_pos.x,
-            (int)labels[i].screen_pos.y,
-            48,
-            RED
-        );
-    }
+    int table_right = draw_agent_table(labels, label_count, client->agent_colors, values);
 
     const char* visualize_reward = getenv("VISUALIZE_REWARD");
     if (visualize_reward && strcmp(visualize_reward, "1") == 0 && env->active_agent_count >= 1) {
+        rlPushMatrix();
+        rlTranslatef(table_right, 0, 0);
         reward_log[env->timestep] = env->rewards[0];
 
         for (int i = 0; i <= env->timestep / 10; i++) {
@@ -321,6 +374,7 @@ void renderTopDownView(Drive* env, Client* client, float map_height, int obs, in
 
         DrawLineEx((Vector2){65, 170 + sqrtf(0.1) * 100}, (Vector2){80, 170 + sqrtf(0.1) * 100}, 3, WHITE);
         DrawText("-0.1", 20, 158 + sqrtf(0.1) * 100, 24, WHITE);
+        rlPopMatrix();
     }
 
     EndDrawing();
@@ -400,6 +454,7 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
         e->lane_align_reward_coefficient = 3e-2f;
         e->collision_reward_coefficient = 1.0f;
         e->safety_reward_coefficient = 1.0f;
+        e->priority_violation_reward_coefficient = 1.0f;
         e->offroad_reward_coefficient = 1.0f;
         e->stop_line_reward_coefficient = 1.0f;
         e->lane_center_bias = 0.0f;
@@ -419,6 +474,13 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
     // Make client for rendering
     Client* client = (Client*)calloc(1, sizeof(Client));
     env.client = client;
+    static const float brightness[] = {0.0f, -0.2f, 0.2f};
+    Color agent_colors[MAX_AGENTS];
+    for (int i = 0; i < env.active_agent_count; i++) {
+        int shade = (i / AGENT_BLUE_COUNT) % (sizeof(brightness) / sizeof(brightness[0]));
+        agent_colors[i] = ColorBrightness(agent_blues[i % AGENT_BLUE_COUNT], brightness[shade]);
+    }
+    client->agent_colors = agent_colors;
 
     float map_width = env.grid_map->bottom_right_x - env.grid_map->top_left_x;
     float map_height = env.grid_map->top_left_y - env.grid_map->bottom_right_y;
@@ -491,12 +553,13 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
             if (!client->priority_highlights && env.num_objects) abort();
         }
         for (int i = 0; i <= frame_count; i++) {
+            // Evaluate the displayed state once, before applying its actions.
+            torch_model_forward(net, env.observations, (int*)env.actions);
             if (i % frame_skip == 0) {
-                renderTopDownView(&env, client, map_height, 0, 0, 0, frame_count, NULL, log_trajectories, show_grid, reward_log);
+                renderTopDownView(&env, client, map_height, 0, 0, 0, frame_count, NULL, log_trajectories, show_grid, reward_log, torch_model_values(net));
                 WriteFrame(&topdown_recorder, img_width, img_height);
                 rendered_frames++;
             }
-            torch_model_forward(net, env.observations, (int*)env.actions);
             c_step(&env);
         }
     }
