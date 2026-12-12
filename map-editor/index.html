@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PufferDrive · Map editor</title>
+<style>
+:root{color-scheme:dark;--bg:#101719;--panel:#182124;--line:#303d40;--text:#e1ebe8;--muted:#99adaa;--accent:#bce98a;--road:#8cc8f4;--ped:#e5abde}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px system-ui,-apple-system,sans-serif}button,input,select,textarea{font:inherit;color:inherit}button,select,input,textarea{background:#111a1d;border:1px solid var(--line);border-radius:5px;padding:7px 9px}button{cursor:pointer}button:hover{background:#2c3d40;border-color:#708681}button:disabled{opacity:.35;cursor:default}button.active,.primary{color:#172219;background:var(--accent);border-color:var(--accent)}button.active:hover,.primary:hover{background:#d0f3ab}input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}input[type=checkbox],input[type=radio]{accent-color:var(--accent)}input[type=range]{padding:0;width:100%;height:14px}input[type=file]{display:none}h1,h2,h3,p{margin:0}h1{font-size:15px;letter-spacing:.2px}h2{font-size:11px;text-transform:uppercase;letter-spacing:1.4px;color:var(--muted);margin-bottom:12px}h3{font-size:14px;margin-bottom:8px}small,.muted{color:var(--muted)}header{height:58px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:16px;padding:0 20px;background:var(--panel)}.brand{width:225px;display:flex;align-items:center;gap:10px}.logo{width:27px;height:27px;display:grid;place-items:center;border:1px solid var(--accent);color:var(--accent);border-radius:7px;font-size:18px}.badge{font:10px ui-monospace,monospace;color:var(--muted);letter-spacing:1px}.spacer{flex:1}.row{display:flex;gap:7px;align-items:center}.row>*{min-width:0}.grow{flex:1}.workspace{display:grid;grid-template-columns:268px minmax(260px,1fr) 310px;height:calc(100dvh - 58px)}aside{background:var(--panel);overflow-y:auto;scrollbar-width:thin}#left{border-right:1px solid var(--line)}#right{border-left:1px solid var(--line)}section{padding:18px;border-bottom:1px solid var(--line)}.layer{border:1px solid var(--line);border-radius:7px;padding:11px;margin:9px 0}.layer.editing{border-color:#7da269;background:#202b26}.layer .filename{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:9px 0 5px;color:var(--muted);font-size:11px}.layer .stats{font:10px ui-monospace,monospace;color:var(--muted);margin-bottom:10px}.layer .row button{font-size:11px;padding:5px 8px}.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:5px}.check{display:flex;align-items:center;gap:6px;margin:9px 0;color:var(--muted);cursor:pointer}.check input{margin:0}.tools{display:grid;grid-template-columns:1fr 1fr;gap:7px}.tools button{text-align:left;padding:9px 7px;font-size:12px}.key{float:right;color:var(--muted);font-size:10px}.tools .active .key{color:#455736}.field{display:block;margin:10px 0;color:var(--muted);font-size:11px}.field>input,.field>select{display:block;width:100%;margin-top:5px;color:var(--text)}.hint{font-size:11px;line-height:1.6;color:var(--muted)}#view{position:relative;overflow:hidden;background:#10191c;min-width:0}canvas{width:100%;height:100%;display:block;touch-action:none;outline:none}#viewbar{position:absolute;top:15px;left:15px;right:15px;display:flex;gap:6px;pointer-events:none}#viewbar>*{pointer-events:auto}.glass{background:#182124ee;border:1px solid var(--line);border-radius:6px;box-shadow:0 2px 15px #0003}.zoom{display:flex}.zoom button{border:0;border-radius:0;background:none}.zoom button+button{border-left:1px solid var(--line)}#modePill{padding:8px 12px;font-size:11px;color:var(--accent)}#welcome{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}#welcome>div{width:min(390px,80%);text-align:center;padding:30px}.hero-symbol{font-size:38px;color:var(--accent);margin-bottom:15px}#welcome h3{font-size:24px;letter-spacing:-.6px;margin-bottom:12px}#welcome p{color:var(--muted);line-height:1.7}#welcome button{pointer-events:auto;margin-top:20px}#statusbar{position:absolute;bottom:0;left:0;right:0;display:flex;gap:15px;padding:9px 14px;background:#182124ed;border-top:1px solid var(--line);font:10px ui-monospace,monospace;color:var(--muted);pointer-events:none}#coords{margin-left:auto}#scale{white-space:nowrap;position:absolute;left:18px;bottom:47px;border-bottom:2px solid #bccbc8;text-align:center;padding:4px;font:10px ui-monospace,monospace;color:#bccbc8}#toast{position:absolute;bottom:85px;left:50%;transform:translateX(-50%);max-width:90%;padding:11px 16px;display:none;z-index:5;font-size:12px}#busy{position:fixed;inset:58px 0 0;background:#0c141be8;z-index:20;display:none;align-items:center;justify-content:center}#busy>div{width:400px;padding:28px;line-height:1.7}progress{width:100%;accent-color:var(--accent);margin:12px 0}.legend{display:grid;grid-template-columns:30px 1fr;align-items:center;gap:10px;font-size:11px;color:var(--muted)}.swatch{height:0;border-top:2px solid}.virtual{border-top:2px dashed #647d94}.curb{border-top:4px solid #f2b66c}.border{border-top:2px solid #e48280}.marking{border-top:2px solid #e7e5b5}.guard{border-top:4px double #cd98e8}.stop{border-top:3px solid #fa7393}.empty-inspector{padding:34px 22px;line-height:1.7;color:var(--muted)}.empty-inspector strong{display:block;color:var(--text);margin-bottom:7px}#selectionTitle{font-size:18px;overflow-wrap:anywhere;letter-spacing:-.4px;margin:6px 0}.chip{display:inline-block;font:10px ui-monospace,monospace;color:var(--accent);border:1px solid #5a7351;padding:3px 6px;border-radius:4px}.tag-row{display:grid;grid-template-columns:1fr 1fr 24px;gap:4px;margin:5px 0}.tag-row input{width:100%;font-size:11px;padding:6px}.tag-row button{padding:0;color:var(--muted)}.member{display:grid;grid-template-columns:68px 1fr 62px;gap:4px;margin:5px 0}.member input,.member select{width:100%;font-size:10px;padding:5px}.memberline{display:flex;gap:7px;align-items:center;margin:5px 0;font-size:11px}.memberline button{font-size:11px;padding:4px 7px;overflow:hidden;text-overflow:ellipsis}.danger{color:#f39e9e}.full{width:100%}.mono{font-family:ui-monospace,monospace}.result{display:block;width:100%;text-align:left;margin:5px 0;font-size:11px}.hidden{display:none!important}dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;max-width:600px;padding:28px;line-height:1.7}dialog::backdrop{background:#000a}dialog h3{font-size:20px}dialog p{margin:12px 0}kbd{background:#0d171a;border:1px solid var(--line);padding:1px 5px;border-radius:3px;font-size:11px}#drawActions{margin-top:12px}#issues{max-height:260px;overflow:auto}.north{position:absolute;right:20px;bottom:50px;color:var(--muted);text-align:center;font:11px ui-monospace,monospace;pointer-events:none}.north b{display:block;font-size:20px;color:var(--accent)}@media(max-width:1100px){.workspace{grid-template-columns:228px minmax(200px,1fr) 270px}section{padding:13px}.brand{width:auto}.badge{display:none}}@media(max-width:760px){.workspace{grid-template-columns:190px minmax(220px,1fr) 240px;overflow-x:auto}header{padding:0 10px}.workspace aside{font-size:12px}.header-note{display:none}}
+
+.value-editor{display:block;min-width:0}.value-editor select,.value-editor input{width:100%;min-width:0}.field .value-editor{margin-top:5px;color:var(--text)}.custom-value{margin-top:5px}.tag-row{align-items:start}.tag-row.tag-choice{grid-template-columns:80px minmax(0,1fr) 24px}.tag-row select{font-size:11px;padding:6px 3px}.tag-row button{height:29px}.filter-group{margin-top:14px}.filter-group summary{font-size:12px;cursor:pointer}.filter-actions{display:flex;gap:5px;margin:9px 0}.filter-actions button{font-size:10px;padding:4px 8px}.filter-list{max-height:182px;overflow-y:auto;scrollbar-width:thin}.filter-row{display:flex;align-items:center;gap:6px;margin:7px 0}.filter-row .check{flex:1;margin:0;min-width:0;font-size:11px}.filter-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.filter-count{margin-left:auto;font:10px ui-monospace,monospace;color:var(--muted)}.filter-only{font-size:10px;padding:3px 5px}.filter-group small{font-size:10px;color:var(--muted)}
+
+.connection-group{margin-top:13px}.connection-group h3{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:3px;margin-bottom:5px}.connection-group h3 .filter-count{margin-left:auto}.connection-row{margin:7px 0;padding-left:10px;border-left:1px solid var(--line)}.connection-target{font-size:11px;text-align:left;overflow-wrap:anywhere}.connection-row .hint{font-size:10px;margin-top:4px;overflow-wrap:anywhere}.connection-regulation,.reveal-connection{font-size:10px;padding:4px 6px;margin-top:4px}.connection-regulation{margin-right:5px}#fitConnections{font-size:11px;padding:5px 8px}
+</style>
+</head>
+<body>
+<header><div class="brand"><span class="logo">↗</span><h1>PufferDrive <span class="muted">/ maps</span></h1></div><span class="badge">LANELET2 WORKSPACE</span><span class="spacer"></span><small class="header-note">Local files · works offline</small><button id="helpButton">Guide & shortcuts</button><button class="primary" id="openBoth">Open OSM files</button><input id="files" type="file" accept=".osm,.xml" multiple></header>
+<div class="workspace">
+<aside id="left">
+<section><h2>01 / Map layers</h2><div id="layers"></div><p class="hint">Eye checkbox: show or hide. Radio: choose where new elements are created.</p></section>
+<section><h2>02 / Create & edit</h2><div class="tools"><button data-mode="select" class="active">↖ Select <span class="key">V</span></button><button data-mode="way">⌁ Draw way <span class="key">W</span></button><button data-mode="lane">⇉ Draw lanelet <span class="key">L</span></button><button data-mode="pair">⋈ Join bounds <span class="key">B</span></button></div>
+<div id="wayOptions" class="hidden"><label class="field">Way type<span class="value-editor"><select id="drawType"><option>road_border</option></select></span></label><label class="field">Subtype<span class="value-editor"><select id="drawSubtype"><option value="">Not set</option></select></span></label></div>
+<div id="laneOptions" class="hidden"><label class="field">Lanelet subtype<span class="value-editor"><select id="laneSubtype"><option>road</option></select></span></label><div id="widthOptions"><label class="field">Width (metres)<input id="laneWidth" type="number" min="0.2" max="100" step="0.1" value="3.5"></label><label class="field">Boundary type<span class="value-editor"><select id="boundType"><option>road_border</option></select></span></label></div><p class="hint" id="pairHint"></p></div>
+<label class="field hidden" id="elevationField">New point elevation (m)<input id="drawElevation" type="number" step="0.1" value="0"></label>
+<div id="drawActions" class="hidden"><div class="row"><button id="finishDraw" class="primary grow">Finish</button><button id="cancelDraw">Cancel</button></div><p class="hint" id="drawHint" style="margin-top:8px"></p></div>
+<label class="check"><input id="snap" type="checkbox" checked>Snap to points in active layer</label><div class="row"><button id="undo" class="grow" disabled>↶ Undo</button><button id="redo" class="grow" disabled>↷ Redo</button></div></section>
+<section id="typeFilters"><h2>03 / Type filters</h2><p class="hint">Applies to both layers. Hidden types cannot be picked on the map; exports keep every type.</p><details class="filter-group" open><summary>Lanelets · subtype <small id="laneletFilterSummary"></small></summary><div class="filter-actions"><button data-filter-all="lanelet">All</button><button data-filter-none="lanelet">None</button></div><div id="laneletFilters" class="filter-list"></div></details><details class="filter-group" open><summary>Linestrings · type <small id="wayFilterSummary"></small></summary><div class="filter-actions"><button data-filter-all="way">All</button><button data-filter-none="way">None</button></div><div id="wayFilters" class="filter-list"></div></details><p class="hint" style="margin-top:10px">Lanelet filters also hide their exclusive bounds and centerlines. Shared lines remain if a visible lanelet uses them.</p></section>
+<section><h2>04 / Display</h2><label class="check"><input id="showFills" type="checkbox" checked>Lanelet surfaces</label><label class="check"><input id="showArrows" type="checkbox" checked>Travel direction</label><label class="check"><input id="showNodes" type="checkbox">Points (when zoomed in)</label><label class="check"><input id="showGrid" type="checkbox" checked>Metre grid</label><div class="legend" style="margin-top:18px"><span class="swatch border"></span><span>Road border</span><span class="swatch curb"></span><span>Curbstone</span><span class="swatch virtual"></span><span>Virtual / nonphysical</span><span class="swatch marking"></span><span>Painted marking</span><span class="swatch guard"></span><span>Guard rail / fence</span><span class="swatch stop"></span><span>Stop / yield line</span></div><p class="hint" style="margin-top:12px">Boundary styles show map semantics. Dashed virtual lines are editing guides.</p></section>
+<section><h2>Find an element</h2><form id="searchForm" class="row"><input id="search" class="grow" placeholder="ID, tag, or name" aria-label="Find element"><button>Find</button></form><div id="results"></div><button id="validate" class="full" style="margin-top:12px">Check active map</button><div id="issues"></div></section>
+</aside>
+<main id="view"><canvas id="map" tabindex="0" aria-label="Map editing canvas. Drag to pan, scroll to zoom, click to inspect."></canvas><div id="viewbar"><div class="zoom glass"><button id="zoomIn" title="Zoom in">+</button><button id="zoomOut" title="Zoom out">−</button><button id="fit">Fit layers</button></div><span class="spacer"></span><div id="modePill" class="glass">SELECT / INSPECT</div></div><div id="welcome"><div><div class="hero-symbol">⌁</div><h3>A workspace for your roads.</h3><p>Open the road and pedestrian OSM maps to explore them together. Or start an empty layer and draw your first lanelet.</p><button id="startEmpty">Start an empty map ↗</button></div></div><div id="scale"></div><div class="north"><b>↑</b>N</div><div id="toast" class="glass" role="status"></div><div id="statusbar"><span id="status">Ready to open .osm files</span><span id="coords">58.385345, 26.726272</span></div></main>
+<aside id="right"><div id="inspector" class="empty-inspector"><strong>Select an element.</strong>Click a boundary or lanelet to inspect its tags and geometry.<br><br>Click again to cycle overlapping elements. Hold <kbd>Alt</kbd> to prefer lanelets.<br><br>Select a way to drag its points. <kbd>Shift</kbd> + click a selected segment to insert a point.</div></aside>
+</div>
+<div id="busy" role="status"><div class="glass"><h3 id="busyTitle">Reading map…</h3><progress id="progress" max="1" value="0"></progress><p class="hint" id="busyDetail">Large maps can take a few seconds.</p></div></div>
+<dialog id="help"><h3>Build, inspect, refine.</h3><p>Open both files with <b>Open OSM files</b>, or use <b>Open</b> on a specific layer. Each layer has independent visibility, opacity, editing history and download. Files stay in this browser tab; download your edits before closing.</p><p><b>Navigate:</b> drag empty space to pan; scroll to zoom at the pointer. Middle/right drag or <kbd>Space</kbd> + drag pans in any tool. <kbd>F</kbd> fits visible layers. Search accepts an ID (also <code>way/123</code>), name, or <code>key=value</code>.</p><p><b>Filter:</b> use the Lanelets and Linestrings checkboxes to hide types, or <b>Only</b> to isolate one. Counts cover both loaded files. Lanelet filters also hide their exclusive bounds and centerlines; lines shared with visible lanelets remain. Filters do not change exports.</p><p><b>Inspect:</b> click a way or lanelet; click repeatedly to cycle overlaps. <kbd>Alt</kbd> prefers lanelets. Choose type and subtype from the dropdowns, then <b>Apply tags</b>. Subtype options follow the chosen type. Map-specific values are included; <b>Custom…</b> allows another value. Choose <b>Not set</b> to remove type/subtype, or edit any other tag as text. Relation members link to their elements; the member editor also supports regulatory relations. Unknown tags and XML metadata are retained.</p><p><b>Lanelet connections:</b> select a lanelet to see successors, predecessors, left/right neighbors, and explicit or regulatory links in its inspector. Hover a connection to highlight it, click to inspect it, or use <b>Fit links</b> to frame the visible neighbors. <b>Reveal</b> unhides a filtered target. Endpoint links require shared point IDs; equal coordinates alone do not connect lanelets. Neighbors share boundary way IDs, including opposing lanes. These are connections in the direction defined by left/right bounds; participant restrictions, reverse travel and lane-change permissions are not evaluated. Regulatory roles are shown exactly as recorded.</p><p><b>Geometry:</b> select a way, then drag a vertex. Shared points move all connected ways. <kbd>Shift</kbd> + click a segment inserts a vertex. Click a vertex to edit coordinates or remove it from its way. Snapping reuses point IDs only within the active layer; <kbd>Alt</kbd> temporarily disables it.</p><p><b>Draw way (W):</b> click vertices; <kbd>Enter</kbd> or double-click finishes. <kbd>Backspace</kbd> removes the last point, <kbd>Esc</kbd> cancels. Set type, subtype and elevation before finishing.</p><p><b>Draw lanelet (L):</b> draw a centerline in the direction of travel. The editor creates left/right bounds, a centerline and a lanelet relation at the chosen width. Sharp turns may need smaller segments or manual bounds. To connect lanelets reliably, reuse boundary endpoint IDs with snapping.</p><p><b>Join bounds (B):</b> select an existing left way, then a right way in the active layer; click <b>Create lanelet</b>. Left/right roles determine travel direction. Boundary point order is aligned automatically.</p><p><b>Undo:</b> <kbd>Ctrl/Cmd Z</kbd>; redo: <kbd>Ctrl/Cmd Shift Z</kbd>. Delete removes the selected unreferenced element. Referenced ways/points must be detached first. Downloads are local Lanelet2 OSM files, with original IDs preserved and new negative IDs. This editor does not upload to OpenStreetMap.</p><button id="closeHelp" class="primary">Got it</button></dialog>
+<script>
+'use strict';
+// One-file, dependency-free editor. Imported XML is retained verbatim; exports splice
+// only changed primitives. XML is parsed in bounded batches, never one giant DOM.
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const parser = new DOMParser(), serializer = new XMLSerializer();
+const pause = () => new Promise(r => setTimeout(r, 0));
+const K = Math.PI / 180, R = 6378137, LAT0 = 58.385345, LON0 = 26.726272, COS = Math.cos(LAT0*K);
+const project = (lat,lon) => ({x:(lon-LON0)*K*R*COS,y:(lat-LAT0)*K*R});
+const unproject = p => ({lat:p.y/(K*R)+LAT0,lon:p.x/(K*R*COS)+LON0});
+const dist = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
+const kinds = ['node','way','relation'];
+const WAY_TYPES = ['road_border','curbstone','virtual','guard_rail','fence','line_thin','line_thick','stop_line','traffic_light','crosswalk','pedestrian_marking','road','bus_lane','bicycle_lane','keepout'];
+const LANE_SUBTYPES = ['road','walkway','crosswalk','bus_lane','bicycle_lane','right_of_way'];
+const SUBTYPE_OPTIONS = {
+ way: {
+  line_thin:['solid','dashed','solid_solid','solid_dashed','dashed_solid'],
+  line_thick:['solid','dashed','solid_solid','solid_dashed','dashed_solid'],
+  curbstone:['low','high'], virtual:['centerline','pedestrian_start','pedestrian_end'],
+  stop_line:['yield','yield_manual','yield_right','yield_stop','priority','traffic_light','speed_bump'],
+  traffic_light:['red_yellow_green']
+ },
+ relation: {lanelet:LANE_SUBTYPES,regulatory_element:['right_of_way','traffic_light']}
+};
+const hiddenTypes = {lanelet:new Set(),way:new Set()};
+const CUSTOM_OPTION = '\u0000custom'; // XML attribute values cannot contain this sentinel.
+const CONNECTION_GROUPS = [
+ {key:'successors',label:'Successors',color:'#8cdda4'},
+ {key:'predecessors',label:'Predecessors',color:'#80bffd'},
+ {key:'left',label:'Left neighbors',color:'#f1c477'},
+ {key:'right',label:'Right neighbors',color:'#f39873'},
+ {key:'other',label:'Explicit / regulatory links',color:'#c5a0ee'}
+];
+let showConnections=true,connectionHover=null;
+const state = {layers:[],active:0,mode:'select',selection:null,nodeContext:null,draw:[],pair:[],history:[],future:[],pointer:null,space:false,loading:false,view:{x:0,y:0,zoom:3},hits:null};
+const canvas = $('map'), ctx = canvas.getContext('2d'), scene = document.createElement('canvas'), sc = scene.getContext('2d');
+let width=1,height=1,dpr=1,sceneDirty=true,framePending=false,toastTimer;
+function notify(message){$('toast').textContent=message;$('toast').style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').style.display='none',5500);}
+function busy(on,title='',detail='',fraction=0){state.loading=on;$('busy').style.display=on?'flex':'none';$('busyTitle').textContent=title;$('busyDetail').textContent=detail;$('progress').value=fraction;}
+function readXML(text){const doc=parser.parseFromString(text,'application/xml');if(doc.getElementsByTagName('parsererror').length)throw Error('Invalid XML: '+doc.getElementsByTagName('parsererror')[0].textContent.slice(0,180));return doc;}
+function emptyLayer(slot){return {slot,name:slot?'pedestrian.osm':'tartu_large_processed.osm',loaded:false,visible:true,opacity:slot?.8:1,source:'<?xml version="1.0" encoding="UTF-8"?>\n<osm version="0.6" generator="PufferDrive map editor">\n</osm>\n',node:new Map(),way:new Map(),relation:new Map(),dirty:new Map(),next:-1n,grid:new Map(),overflow:[],bounds:null,close:0,insert:{},boundsRanges:[],undo:[],redo:[]};}
+state.layers=[emptyLayer(0),emptyLayer(1)];
+function active(){return state.layers[state.active];}
+// Cache observed values and lanelet ownership once per import/edit, never per frame.
+function refreshTypeCatalog(layer){
+ layer.connectionIndex=null;
+ const catalog={way:new Map(),relation:new Map()};
+ for(const kind of ['way','relation'])for(const e of layer[kind].values()){
+  if(kind==='way')e.laneTypes=[];else e.boundDirections=null;
+  if(e.deleted)continue;
+  const type=e.tags.type||'',subtype=e.tags.subtype||'';
+  if(!catalog[kind].has(type))catalog[kind].set(type,{count:0,subtypes:new Map()});
+  const entry=catalog[kind].get(type);entry.count++;
+  entry.subtypes.set(subtype,(entry.subtypes.get(subtype)||0)+1);
+  if(kind==='relation'&&type==='lanelet')for(const m of e.members){
+   if(m.type!=='way'||!['left','right','centerline'].includes(m.role))continue;
+   const way=alive(layer,'way',m.ref);
+   if(way&&!way.laneTypes.includes(subtype))way.laneTypes.push(subtype);
+  }
+ }
+ layer.typeCatalog=catalog;
+}
+function typeOptions(kind,key,type=''){
+ const presets=SUBTYPE_OPTIONS[kind]||{};
+ const known=key==='type'?(kind==='way'?WAY_TYPES:kind==='relation'?['lanelet','regulatory_element','multipolygon']:[]):(Object.hasOwn(presets,type)?presets[type]:[]);
+ const values=new Set(known);
+ for(const l of state.layers){const catalog=l.typeCatalog?.[kind];if(!l.loaded||!catalog)continue;
+  for(const value of key==='type'?catalog.keys():(catalog.get(type)?.subtypes.keys()||[]))if(value)values.add(value);
+ }
+ return [...values];
+}
+function filterCounts(group){
+ const counts=new Map();
+ for(const l of state.layers){if(!l.loaded)continue;const catalog=l.typeCatalog;
+  if(group==='lanelet')for(const [value,count] of catalog?.relation.get('lanelet')?.subtypes||[])counts.set(value,(counts.get(value)||0)+count);
+  else if(group==='way')for(const [value,{count}] of catalog?.way||[])counts.set(value,(counts.get(value)||0)+count);
+ }
+ return new Map([...counts].sort(([a],[b])=>a.localeCompare(b)));
+}
+function passesTypeFilters(e){
+ if(e.kind==='way')return !hiddenTypes.way.has(e.tags.type||'')&&(!e.laneTypes?.length||e.laneTypes.some(type=>!hiddenTypes.lanelet.has(type)));
+ return e.kind!=='relation'||e.tags.type!=='lanelet'||!hiddenTypes.lanelet.has(e.tags.subtype||'');
+}
+function elementVisible(layer,e){
+ if(!e||e.deleted||!layer.visible||layer.opacity===0||!passesTypeFilters(e))return false;
+ if(e.kind==='node'&&state.selection?.slot===layer.slot&&state.selection.id===e.id&&state.nodeContext){
+  const way=alive(layer,'way',state.nodeContext);if(way&&!passesTypeFilters(way))return false;
+ }
+ return true;
+}
+function applyTypeFilters(){
+ state.hits=null;state.pointer=null;connectionHover=null;
+ const {layer,e}=selection();
+ if(e&&!elementVisible(layer,e)){state.selection=null;state.nodeContext=null;renderInspector();}
+ state.pair=state.pair.filter(e=>elementVisible(active(),e));
+ renderTypeFilters();updateConnectionsPanel();updateToolUI();invalidate();
+}
+function setTypeFilter(group,value,show){
+ if(show)hiddenTypes[group].delete(value);else hiddenTypes[group].add(value);
+ applyTypeFilters();
+}
+function filterGroup(group,mode,only=''){
+ if(mode==='all')hiddenTypes[group].clear();
+ else {hiddenTypes[group]=new Set(filterCounts(group).keys());if(mode==='only')hiddenTypes[group].delete(only);}
+ applyTypeFilters();
+}
+function renderTypeFilters(){
+ for(const group of ['lanelet','way']){
+  const counts=filterCounts(group),host=$(group+'Filters');
+  const shown=[...counts.keys()].filter(value=>!hiddenTypes[group].has(value)).length;
+  $(group+'FilterSummary').textContent=counts.size?`${shown}/${counts.size}`:'';
+  host.replaceChildren();
+  if(!counts.size){host.innerHTML='<p class="hint">No '+(group==='lanelet'?'lanelets':'linestrings')+' in the loaded layers.</p>';continue;}
+  for(const [value,count] of counts){
+   const row=document.createElement('div');row.className='filter-row';
+   const label=value||(group==='lanelet'?'(no subtype)':'(no type)');
+   row.innerHTML=`<label class="check"><input type="checkbox" data-filter-group="${group}" data-filter-value="${esc(value)}" ${hiddenTypes[group].has(value)?'':'checked'}><span class="filter-name" title="${esc(label)}">${esc(label)}</span><span class="filter-count">${count.toLocaleString()}</span></label><button class="filter-only" title="Show only ${esc(label)} ${group==='lanelet'?'lanelets':'linestrings'}">Only</button>`;
+   row.querySelector('input').onchange=event=>setTypeFilter(group,value,event.target.checked);
+   row.querySelector('button').onclick=()=>filterGroup(group,'only',value);host.appendChild(row);
+  }
+ }
+}
+function choiceValue(control){
+ return control.tagName==='SELECT'&&control.value===CUSTOM_OPTION?control.parentElement.querySelector('.custom-value').value:control.value;
+}
+function configureChoice(control,values,current='',changed=()=>{}){
+ const options=[...new Set(values.filter(Boolean))];
+ if(current&&!options.includes(current))options.push(current);
+ control.replaceChildren(new Option('Not set',''),...options.map(value=>new Option(value,value)),new Option('Custom…',CUSTOM_OPTION));
+ control.value=current;
+ let custom=control.parentElement.querySelector('.custom-value');
+ if(!custom){custom=document.createElement('input');custom.className='custom-value hidden';custom.placeholder='Custom value';control.after(custom);}
+ custom.setAttribute('aria-label',(control.getAttribute('aria-label')||control.id)+' custom value');
+ custom.classList.add('hidden');custom.value=current;
+ control.onchange=()=>{const isCustom=control.value===CUSTOM_OPTION;custom.classList.toggle('hidden',!isCustom);if(isCustom){custom.value='';custom.focus();}changed();};
+ custom.oninput=changed;
+}
+function refreshDrawingChoices(){
+ configureChoice($('drawType'),typeOptions('way','type'),choiceValue($('drawType')),()=>{
+  configureChoice($('drawSubtype'),typeOptions('way','subtype',choiceValue($('drawType'))),choiceValue($('drawSubtype')));
+ });
+ configureChoice($('drawSubtype'),typeOptions('way','subtype',choiceValue($('drawType'))),choiceValue($('drawSubtype')));
+ configureChoice($('boundType'),typeOptions('way','type'),choiceValue($('boundType')));
+ configureChoice($('laneSubtype'),typeOptions('relation','subtype','lanelet'),choiceValue($('laneSubtype')));
+}
+function elementXML(layer,e){return e.xml ?? layer.source.slice(e.start,e.end);}
+function elementDOM(layer,e){return readXML(elementXML(layer,e)).documentElement;}
+function tagsOf(el){const tags=Object.create(null);for(const c of el.children)if(c.tagName==='tag')tags[c.getAttribute('k')]=c.getAttribute('v');return tags;}
+function decodeElement(el,start=-1,end=-1){
+ const kind=el.tagName,id=el.getAttribute('id');if(!/^-?\d+$/.test(id||''))throw Error('Invalid '+kind+' ID.');
+ const e={kind,id,start,end,deleted:el.getAttribute('action')==='delete'||el.getAttribute('visible')==='false'};
+ if(kind==='node'){const lat=Number(el.getAttribute('lat')),lon=Number(el.getAttribute('lon'));if(!e.deleted&&(!el.hasAttribute('lat')||!el.hasAttribute('lon')||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180))throw Error('Invalid coordinates on node '+id);Object.assign(e,project(lat,lon));}
+ else {e.tags=tagsOf(el);if(kind==='way')e.refs=Array.from(el.children).filter(c=>c.tagName==='nd').map(c=>c.getAttribute('ref'));else e.members=Array.from(el.children).filter(c=>c.tagName==='member').map(c=>({type:c.getAttribute('type'),ref:c.getAttribute('ref'),role:c.getAttribute('role')||''}));}
+ return e;
+}
+async function parseOSM(source,slot,name){
+ const layer=emptyLayer(slot);layer.source=source;layer.name=name;layer.loaded=true;
+ // Token boundaries respect quoted '>' characters, comments and processing instructions.
+ const tokens=/<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<(?:[^>"']|"[^"]*"|'[^']*')*>/g;
+ let stack=[],rootOpen='',batchStart=0,ranges=[],count=0,rootEnded=false,lastEnd=0;
+ async function flush(end){
+  if(!ranges.length)return;
+  const doc=readXML(rootOpen+source.slice(batchStart,end)+'</osm>');
+  const elements=Array.from(doc.documentElement.children);
+  if(elements.length!==ranges.length)throw Error('Unexpected XML structure.');
+  elements.forEach((el,i)=>{const range=ranges[i],kind=el.tagName;
+   if(kinds.includes(kind)){const e=decodeElement(el,range.start,range.end);if(layer[kind].has(e.id))throw Error('Duplicate '+kind+' ID '+e.id);layer[kind].set(e.id,e);if(e.id[0]==='-'&&BigInt(e.id)<=layer.next)layer.next=BigInt(e.id)-1n;count++;}
+   else if(kind==='bounds')layer.boundsRanges.push(range);
+  });
+  ranges=[];batchStart=end;busy(true,'Reading '+name,count.toLocaleString()+' elements · parsing XML',end/source.length*.7);await pause();
+ }
+ let topStart=0;
+ for(let match; (match=tokens.exec(source));){const token=match[0],start=match.index,end=tokens.lastIndex;
+  if(token.startsWith('<!DOCTYPE')||token.startsWith('<!ENTITY'))throw Error('OSM files with DTD/entity declarations are not supported.');
+  if(token.startsWith('<?')||token.startsWith('<!--')||token.startsWith('<![CDATA['))continue;
+  const closing=/^<\//.test(token),self=/\/\s*>$/.test(token),m=token.match(/^<\/?\s*([\w:.-]+)/);if(!m)throw Error('Malformed XML tag.');const tag=m[1];
+  if(!stack.length){if(rootEnded||closing||tag!=='osm'||self)throw Error('Expected one <osm> document.');rootOpen=token;readXML(source.slice(0,end)+'</osm>');stack.push(tag);batchStart=end;lastEnd=end;continue;}
+  if(closing){if(stack.pop()!==tag)throw Error('Mismatched XML closing tag: '+tag);if(!stack.length){await flush(start);readXML(rootOpen+source.slice(batchStart,start)+'</osm>'+source.slice(end));layer.close=start;rootEnded=true;lastEnd=end;continue;}}
+  else {if(stack.length===1)topStart=start;if(!self)stack.push(tag);}
+  if(stack.length===1&&(closing||self)){ranges.push({start:topStart,end});if(ranges.length>=1800)await flush(end);}
+  lastEnd=end;
+ }
+ if(!rootEnded||stack.length||source.slice(lastEnd).trim().replace(/<!--[\s\S]*?-->/g,'').trim())throw Error('Incomplete OSM XML document.');
+ layer.insert={node:layer.way.values().next().value?.start??layer.relation.values().next().value?.start??layer.close,way:layer.relation.values().next().value?.start??layer.close,relation:layer.close};
+ await buildGeometry(layer,true);return layer;
+}
+function alive(layer,kind,id){const e=layer[kind]?.get(id);return e&&!e.deleted?e:null;}
+function points(layer,way){return way.refs.map(id=>alive(layer,'node',id)).filter(Boolean);}
+function boxOf(ps){if(!ps.length)return null;let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;for(const p of ps){x0=Math.min(x0,p.x);y0=Math.min(y0,p.y);x1=Math.max(x1,p.x);y1=Math.max(y1,p.y);}return {x0,y0,x1,y1};}
+function union(a,b){if(!a)return b?{...b}:null;if(!b)return a;return{x0:Math.min(a.x0,b.x0),y0:Math.min(a.y0,b.y0),x1:Math.max(a.x1,b.x1),y1:Math.max(a.y1,b.y1)};}
+function intersects(a,b){return a&&b&&a.x0<=b.x1&&a.x1>=b.x0&&a.y0<=b.y1&&a.y1>=b.y0;}
+// Normalize boundary directions using the Lanelet2 align convention (the sign
+// of distance to the other boundary's middle vertex), including the vertex bend case.
+// Reference: lanelet2_core/geometry/impl/LineString.h, align and isLeftOf.
+function signedSide(ps,p){
+ let closest=null;
+ for(let i=1;i<ps.length;i++){const candidate=segmentDistance(p,ps[i-1],ps[i]);if(!closest||candidate.distance<closest.distance)closest={...candidate,i};}
+ if(!closest)return 0;
+ const a=ps[closest.i-1],b=ps[closest.i],cross=(a,b,p)=>(b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x);
+ let left=cross(a,b,p)>0;
+ if(closest.t===1&&closest.i+1<ps.length){const next=ps[closest.i+1];if(left!==(cross(b,next,p)>0)&&left===(cross(a,b,next)>0))left=!left;}
+ return closest.distance*(left?1:-1);
+}
+function laneBounds(layer,rel){
+ const get=role=>alive(layer,'way',rel.members.find(m=>m.type==='way'&&m.role===role)?.ref);
+ const l=get('left'),r=get('right');if(!l||!r)return null;
+ const left=points(layer,l),right=points(layer,r);if(left.length<2||right.length<2)return null;
+ if(!rel.boundDirections){
+  const middle=ps=>ps.length>2?ps[Math.floor(ps.length/2)]:{x:(ps[0].x+ps.at(-1).x)/2,y:(ps[0].y+ps.at(-1).y)/2};
+  const reverseLeft=signedSide(left,middle(right))>=0;if(reverseLeft)left.reverse();
+  const reverseRight=signedSide(right,middle(left))<=0;if(reverseRight)right.reverse();
+  rel.boundDirections=[reverseLeft,reverseRight];
+ }else{if(rel.boundDirections[0])left.reverse();if(rel.boundDirections[1])right.reverse();}
+ return{left,right,l,r};
+}
+function lanePolygon(layer,rel){const b=laneBounds(layer,rel);return b?[...b.left,...b.right.slice().reverse()]:[];}
+// Topology uses exact OSM IDs, never a geometric proximity threshold. Keep this
+// index separate from routing rules, and lazily build it only when inspecting lanes.
+function laneEndpoints(layer,rel){
+ if(['left','right'].some(role=>rel.members.filter(m=>m.type==='way'&&m.role===role).length!==1))return null;
+ const bounds=laneBounds(layer,rel);if(!bounds)return null;
+ const edge=(way,ps)=>({way:way.id,start:ps[0].id,end:ps.at(-1).id});
+ const left=edge(bounds.l,bounds.left),right=edge(bounds.r,bounds.right);
+ return {e:rel,left,right,start:left.start+','+right.start,end:left.end+','+right.end};
+}
+function connectionIndex(layer){
+ if(layer.connectionIndex)return layer.connectionIndex;
+ const index={lanes:new Map(),starts:new Map(),ends:new Map(),boundaries:new Map(),users:new Map(),results:new Map()};
+ const add=(map,key,value)=>{if(!map.has(key))map.set(key,[]);map.get(key).push(value);};
+ for(const e of layer.relation.values()){
+  if(e.deleted)continue;
+  for(const m of e.members)if(m.type==='relation')add(index.users,m.ref,{e,role:m.role});
+  if(e.tags.type!=='lanelet')continue;
+  const info=laneEndpoints(layer,e);if(!info)continue;
+  index.lanes.set(e.id,info);add(index.starts,info.start,info);add(index.ends,info.end,info);
+  for(const side of ['left','right'])add(index.boundaries,info[side].way,{info,side});
+ }
+ layer.connectionIndex=index;return index;
+}
+function laneConnections(layer,rel){
+ const result={successors:[],predecessors:[],left:[],right:[],other:[],valid:false};
+ if(!rel||rel.deleted||rel.kind!=='relation'||rel.tags.type!=='lanelet')return result;
+ const index=connectionIndex(layer);if(index.results.has(rel.id))return index.results.get(rel.id);
+ const info=index.lanes.get(rel.id);
+ if(info){
+  result.valid=true;
+  result.successors=(index.starts.get(info.end)||[]).map(peer=>({e:peer.e,detail:'Shared exit → entry point IDs'}));
+  result.predecessors=(index.ends.get(info.start)||[]).map(peer=>({e:peer.e,detail:'Shared entry ← exit point IDs'}));
+  for(const side of ['left','right'])for(const peer of index.boundaries.get(info[side].way)||[]){
+   if(peer.info.e.id===rel.id)continue;
+   const a=info[side],b=peer.info[peer.side],opposing=a.start===b.end&&a.end===b.start&&a.start!==a.end;
+   // Same-role, same-direction boundaries overlap; they are not side neighbors.
+   if(opposing?side!==peer.side:side===peer.side)continue;
+   result[side].push({e:peer.info.e,opposing,detail:(opposing?'Opposing direction':'Same boundary direction')+' · way '+a.way});
+  }
+ }
+ const explicit=new Map(),regulations=new Map();
+ const addExplicit=(peer,detail,reg=null)=>{
+  if(!peer||peer.deleted||peer.id===rel.id||peer.tags.type!=='lanelet')return;
+  if(!explicit.has(peer.id))explicit.set(peer.id,{e:peer,details:[],regulations:[]});
+  const item=explicit.get(peer.id);if(!item.details.includes(detail))item.details.push(detail);
+  if(reg&&!item.regulations.some(r=>r.id===reg.id))item.regulations.push(reg);
+ };
+ for(const m of rel.members){if(m.type!=='relation')continue;const target=alive(layer,'relation',m.ref);
+  if(target?.tags.type==='regulatory_element')regulations.set(target.id,target);
+  else addExplicit(target,'Outgoing member role: '+(m.role||'(none)'));
+ }
+ for(const {e,role} of index.users.get(rel.id)||[]){
+  if(e.tags.type==='regulatory_element')regulations.set(e.id,e);
+  else addExplicit(e,'Incoming member role: '+(role||'(none)'));
+ }
+ for(const reg of regulations.values()){
+  const ownRoles=reg.members.filter(m=>m.type==='relation'&&m.ref===rel.id).map(m=>m.role||'(none)');
+  const own=ownRoles.length?ownRoles.join(', '):'linked';
+  for(const m of reg.members)if(m.type==='relation')addExplicit(alive(layer,'relation',m.ref),(reg.tags.subtype||'regulation')+' · selected: '+own+'; peer: '+(m.role||'(none)'),reg);
+  for(const {e} of index.users.get(reg.id)||[]){
+   // Explicit member roles above take precedence over the generic shared link.
+   if(!reg.members.some(m=>m.type==='relation'&&m.ref===e.id))addExplicit(e,(reg.tags.subtype||'regulation')+' · selected: '+own+'; peer: linked',reg);
+  }
+ }
+ result.other=[...explicit.values()];
+ for(const {key} of CONNECTION_GROUPS){
+  const unique=new Map(result[key].map(item=>[item.e.id,item]));
+  result[key]=[...unique.values()].sort((a,b)=>a.e.id.localeCompare(b.e.id,undefined,{numeric:true}));
+ }
+ index.results.set(rel.id,result);return result;
+}
+function connectionTargets(layer,rel){
+ const connections=laneConnections(layer,rel),targets=new Map();
+ for(const group of CONNECTION_GROUPS)for(const item of connections[group.key])if(!targets.has(item.e.id))targets.set(item.e.id,{...item,group});
+ return [...targets.values()];
+}
+function fitConnections(){
+ const {layer,e}=selection();if(!e)return;
+ let box=e.box;for(const item of connectionTargets(layer,e))if(elementVisible(layer,item.e))box=union(box,item.e.box);
+ fit(box);
+}
+function revealConnection(layer,e){
+ layer.visible=true;if(layer.opacity===0)layer.opacity=1;
+ hiddenTypes.lanelet.delete(e.tags.subtype||'');applyTypeFilters();select(layer,e,true);
+}
+function updateConnectionsPanel(){
+ const host=$('laneConnections');if(!host)return;
+ const {layer,e}=selection();if(!e||e.tags?.type!=='lanelet')return;
+ const connections=laneConnections(layer,e);
+ host.innerHTML=`<h2>Lanelet connections</h2><div class="row"><label class="check grow"><input id="showConnections" type="checkbox" ${showConnections?'checked':''}>Highlight on map</label><button id="fitConnections">Fit links</button></div><p class="hint">Hover a row to highlight; click to inspect. Colors match the map.</p>${!connections.valid?'<p class="hint danger">Boundary references are incomplete; endpoint connections cannot be determined.</p>':''}<div id="connectionGroups"></div><p class="hint" style="margin-top:12px">Successors use shared endpoint IDs in the direction defined by left/right bounds. Neighbors share a boundary way. Traffic rules, reverse travel and lane-change permissions are not evaluated.</p>`;
+ $('showConnections').onchange=event=>{showConnections=event.target.checked;connectionHover=null;invalidate(false);};
+ $('fitConnections').onclick=fitConnections;
+ for(const group of CONNECTION_GROUPS){
+  const section=document.createElement('div');section.className='connection-group';section.dataset.connectionGroup=group.key;
+  section.innerHTML=`<h3><span class="dot" style="background:${group.color}"></span>${group.label}<span class="filter-count">${connections[group.key].length}</span></h3>`;
+  for(const item of connections[group.key]){
+   const hidden=!elementVisible(layer,item.e),row=document.createElement('div');row.className='connection-row';
+   row.innerHTML=`<div class="row"><button class="connection-target grow" data-connection-target="${esc(item.e.id)}">${esc(item.e.id)} · ${esc(item.e.tags.subtype||'lanelet')}${hidden?' · hidden':''}</button>${hidden?'<button class="reveal-connection">Reveal</button>':''}</div><p class="hint">${esc(item.details?.join(' / ')||item.detail)}</p>`;
+   row.querySelector('.connection-target').onclick=()=>select(layer,item.e,true);
+   if(hidden)row.querySelector('.reveal-connection').onclick=()=>revealConnection(layer,item.e);
+   row.onmouseenter=()=>{connectionHover={slot:layer.slot,id:item.e.id};invalidate(false);};
+   row.onmouseleave=()=>{connectionHover=null;invalidate(false);};
+   for(const reg of item.regulations||[]){const button=document.createElement('button');button.className='connection-regulation';button.textContent='Relation '+reg.id;button.onclick=()=>select(layer,reg);row.appendChild(button);}
+   section.appendChild(row);
+  }
+  $('connectionGroups').appendChild(section);
+ }
+}
+function midpointAlong(ps){
+ let length=0;for(let i=1;i<ps.length;i++)length+=dist(ps[i-1],ps[i]);
+ let remaining=length/2;
+ for(let i=1;i<ps.length;i++){const segment=dist(ps[i-1],ps[i]);if(segment&&remaining<=segment){const t=remaining/segment;return{x:ps[i-1].x+t*(ps[i].x-ps[i-1].x),y:ps[i-1].y+t*(ps[i].y-ps[i-1].y)};}remaining-=segment;}
+ return ps[0];
+}
+function laneAnchor(layer,e){const b=laneBounds(layer,e);if(!b)return null;const l=midpointAlong(b.left),r=midpointAlong(b.right);return{x:(l.x+r.x)/2,y:(l.y+r.y)/2};}
+function drawConnections(){
+ const {layer,e}=selection();if(!showConnections||!e||e.tags?.type!=='lanelet'||!elementVisible(layer,e))return;
+ const origin=laneAnchor(layer,e);if(!origin)return;
+ const targets=connectionTargets(layer,e).filter(item=>elementVisible(layer,item.e));
+ ctx.save();
+ for(const {e:peer,group} of targets){
+  if(peer.id===e.id)continue;
+  const anchor=laneAnchor(layer,peer);if(!anchor)continue;
+  const hover=connectionHover?.slot===layer.slot&&connectionHover.id===peer.id;
+  ctx.globalAlpha=connectionHover&&!hover?0.5:0.85;
+  ctx.beginPath();linePath(ctx,lanePolygon(layer,peer),true);ctx.setLineDash([]);ctx.lineWidth=hover?3:1.8;ctx.strokeStyle=group.color;ctx.fillStyle=group.color+'1c';ctx.fill();ctx.stroke();
+  const a=screen(origin),b=screen(anchor);ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.setLineDash([5,5]);ctx.lineWidth=1.4;ctx.stroke();ctx.setLineDash([]);
+  if(group.key==='successors')arrow(ctx,origin,anchor,group.color);
+  else if(group.key==='predecessors')arrow(ctx,anchor,origin,group.color);
+  const text=peer.id;ctx.font='11px ui-monospace,monospace';const size=ctx.measureText(text).width;
+  ctx.fillStyle='#111a1dee';ctx.fillRect(b.x-size/2-5,b.y-10,size+10,19);ctx.fillStyle=group.color;ctx.textAlign='center';ctx.fillText(text,b.x,b.y+3);
+ }
+ ctx.restore();
+}
+function indexFeature(layer,e){if(!e.box)return;const b=e.box,x0=Math.floor(b.x0/100),x1=Math.floor(b.x1/100),y0=Math.floor(b.y0/100),y1=Math.floor(b.y1/100);if((x1-x0+1)*(y1-y0+1)>300){layer.overflow.push(e);return;}for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){const key=x+','+y;if(!layer.grid.has(key))layer.grid.set(key,[]);layer.grid.get(key).push(e);}}
+async function buildGeometry(layer,loading=false){
+ layer.grid.clear();layer.overflow=[];layer.bounds=null;let count=0;
+ for(const e of layer.way.values()){if(e.deleted)continue;e.box=boxOf(points(layer,e));layer.bounds=union(layer.bounds,e.box);indexFeature(layer,e);if(loading&&++count%20000===0){busy(true,'Indexing '+layer.name,'Preparing ways and lanelets',.7+.15*count/Math.max(1,layer.way.size));await pause();}}
+ count=0;for(const e of layer.relation.values()){if(e.deleted)continue;let b=null;for(const m of e.members){if(m.type==='way')b=union(b,alive(layer,'way',m.ref)?.box);}e.box=b;indexFeature(layer,e);if(loading&&++count%20000===0){busy(true,'Indexing '+layer.name,'Building spatial index',.85+.15*count/Math.max(1,layer.relation.size));await pause();}}
+ if(!layer.bounds&&layer.node.size)layer.bounds=boxOf(Array.from(layer.node.values()).filter(e=>!e.deleted));
+ refreshTypeCatalog(layer);
+}
+function query(layer,b){const x0=Math.floor(b.x0/100),x1=Math.floor(b.x1/100),y0=Math.floor(b.y0/100),y1=Math.floor(b.y1/100);if((x1-x0+1)*(y1-y0+1)>5000)return[...layer.way.values(),...layer.relation.values()].filter(e=>!e.deleted&&intersects(e.box,b));const found=new Set(layer.overflow.filter(e=>intersects(e.box,b)));for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++)for(const e of layer.grid.get(x+','+y)||[])if(intersects(e.box,b))found.add(e);return [...found];}
+function world(p){return{x:(p.x-width/2)/state.view.zoom+state.view.x,y:(height/2-p.y)/state.view.zoom+state.view.y};}
+function screen(p){return{x:(p.x-state.view.x)*state.view.zoom+width/2,y:height/2-(p.y-state.view.y)*state.view.zoom};}
+function viewBox(){const a=world({x:-20,y:height+20}),b=world({x:width+20,y:-20});return{x0:a.x,y0:a.y,x1:b.x,y1:b.y};}
+function invalidate(full=true){sceneDirty ||=full;if(!framePending){framePending=true;requestAnimationFrame(render);}}
+function linePath(c,ps,close=false){if(!ps.length)return;const a=screen(ps[0]);c.moveTo(a.x,a.y);for(let i=1;i<ps.length;i++){const p=screen(ps[i]);c.lineTo(p.x,p.y);}if(close)c.closePath();}
+function styleOf(e){const t=e.tags.type||'',s=e.tags.subtype||'';if(t==='virtual')return{color:'#6d879d',width:1,dash:[4,5]};if(t==='road_border')return{color:'#e48280',width:1.8,dash:[]};if(t==='curbstone')return{color:'#f2b66c',width:3.2,dash:[]};if(t==='guard_rail'||t==='fence')return{color:'#cd98e8',width:3,dash:[8,2]};if(t==='stop_line')return{color:'#fa7393',width:2.5,dash:[]};if(t==='traffic_light')return{color:'#bce98a',width:4,dash:[3,2]};if(t==='line_thin'||t==='line_thick')return{color:'#e7e5b5',width:t==='line_thick'?3:1.6,dash:s.includes('dashed')?[7,5]:[]};if(t==='crosswalk'||t==='pedestrian_marking')return{color:'#c4b3e7',width:1.2,dash:[2,3]};return{color:'#688b98',width:1,dash:[]};}
+function arrow(c,a,b,color){a=screen(a);b=screen(b);const length=Math.hypot(b.x-a.x,b.y-a.y);if(length<12)return;const x=(a.x+b.x)/2,y=(a.y+b.y)/2,dx=(b.x-a.x)/length,dy=(b.y-a.y)/length;c.beginPath();c.moveTo(x-dx*5-dy*3,y-dy*5+dx*3);c.lineTo(x+dx*3,y+dy*3);c.lineTo(x-dx*5+dy*3,y-dy*5-dx*3);c.strokeStyle=color;c.lineWidth=1.2;c.setLineDash([]);c.stroke();}
+function drawScene(){
+ sc.setTransform(dpr,0,0,dpr,0,0);sc.fillStyle='#10191c';sc.fillRect(0,0,width,height);const z=state.view.zoom,b=viewBox();
+ if($('showGrid').checked){const step=10**Math.floor(Math.log10(110/z));sc.strokeStyle='#233035';sc.lineWidth=1;sc.setLineDash([]);sc.beginPath();for(let x=Math.ceil(b.x0/step)*step;x<b.x1;x+=step){const p=screen({x,y:0});sc.moveTo(p.x,0);sc.lineTo(p.x,height);}for(let y=Math.ceil(b.y0/step)*step;y<b.y1;y+=step){const p=screen({x:0,y});sc.moveTo(0,p.y);sc.lineTo(width,p.y);}sc.stroke();}
+ let visible=0;
+ for(const layer of state.layers){if(!layer.visible||!layer.loaded)continue;const features=query(layer,b).filter(e=>elementVisible(layer,e)),ways=features.filter(e=>e.kind==='way'),rels=features.filter(e=>e.kind==='relation'&&e.tags.type==='lanelet');visible+=ways.length;sc.globalAlpha=layer.opacity;
+  if($('showFills').checked&&z>.5){const groups=new Map();for(const e of rels){const key=e.tags.subtype==='crosswalk'?'crosswalk':'lane';if(!groups.has(key))groups.set(key,[]);groups.get(key).push(e);}for(const [key,es] of groups){sc.beginPath();for(const e of es)linePath(sc,lanePolygon(layer,e),true);sc.fillStyle=key==='crosswalk'?'#b49adb27':layer.slot?'#d19ac71b':'#78b6e520';sc.fill();}}
+  const groups=new Map();for(const e of ways){const s=styleOf(e),key=JSON.stringify(s);if(!groups.has(key))groups.set(key,{s,es:[]});groups.get(key).es.push(e);}
+  for(const {s,es} of groups.values()){sc.beginPath();for(const e of es)linePath(sc,points(layer,e));sc.strokeStyle=s.color;sc.lineWidth=s.width;sc.setLineDash(s.dash);sc.stroke();}sc.setLineDash([]);
+  if($('showArrows').checked&&z>3){for(const e of rels){const p=laneBounds(layer,e);if(p)arrow(sc,{x:(p.left[0].x+p.right[0].x)/2,y:(p.left[0].y+p.right[0].y)/2},{x:(p.left.at(-1).x+p.right.at(-1).x)/2,y:(p.left.at(-1).y+p.right.at(-1).y)/2},layer.slot?'#d5a1ca':'#89b4d2');}}
+  if($('showNodes').checked&&z>5){sc.beginPath();const seen=new Set();for(const way of ways){for(const p of points(layer,way)){if(seen.has(p.id))continue;seen.add(p.id);const q=screen(p);sc.moveTo(q.x+2,q.y);sc.arc(q.x,q.y,2,0,2*Math.PI);}}sc.fillStyle='#a1b5b9';sc.fill();}
+  sc.globalAlpha=1;
+ }
+ const scale=10**Math.floor(Math.log10(100/z));$('scale').style.width=(scale*z)+'px';$('scale').textContent=scale>=1000?(scale/1000)+' km':scale+' m';
+ $('status').textContent=state.layers.some(l=>l.loaded)?visible.toLocaleString()+' ways in view'+(z<=.5?' · zoom in for surfaces':''):'Ready to open .osm files';
+}
+function drawSelected(layer,e,color='#bce98a',handles=true){if(!elementVisible(layer,e))return;ctx.setLineDash([]);ctx.strokeStyle=color;ctx.lineWidth=3;ctx.beginPath();let ps=[];if(e.kind==='way'){ps=points(layer,e);linePath(ctx,ps);}else if(e.kind==='relation'){ps=lanePolygon(layer,e);if(ps.length){linePath(ctx,ps,true);ctx.fillStyle='#bce98a30';ctx.fill();}else for(const m of e.members){const w=alive(layer,m.type,m.ref);if(w?.kind==='way'&&elementVisible(layer,w))linePath(ctx,points(layer,w));}}ctx.stroke();if(e.kind==='way'&&ps.length>1)arrow(ctx,ps[0],ps[1],color);if(e.kind==='node')ps=[e];if(handles&&(e.kind==='way'||e.kind==='node')){for(const p of ps){const q=screen(p);ctx.beginPath();ctx.arc(q.x,q.y,4.5,0,Math.PI*2);ctx.fillStyle='#17221e';ctx.fill();ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.stroke();}}}
+function render(){framePending=false;if(sceneDirty){drawScene();sceneDirty=false;}ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,width,height);ctx.drawImage(scene,0,0,scene.width,scene.height,0,0,width,height);
+ drawConnections();
+ if(state.selection){const l=state.layers[state.selection.slot];drawSelected(l,alive(l,state.selection.kind,state.selection.id));}
+ for(const [i,e] of state.pair.entries())drawSelected(active(),e,i?'#e5abde':'#bce98a',false);
+ if(state.draw.length){ctx.beginPath();linePath(ctx,[...state.draw,...(state.pointer?[state.pointer]:[])]);ctx.strokeStyle='#bce98a';ctx.lineWidth=2;ctx.setLineDash([6,4]);ctx.stroke();ctx.setLineDash([]);for(const p of state.draw){const q=screen(p);ctx.beginPath();ctx.arc(q.x,q.y,4,0,Math.PI*2);ctx.fillStyle='#bce98a';ctx.fill();}}
+ if(state.pointer?.snap){const p=screen(state.pointer);ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.strokeRect(p.x-7,p.y-7,14,14);}
+}
+function resize(){const r=canvas.getBoundingClientRect();width=r.width;height=r.height;dpr=Math.min(window.devicePixelRatio||1,2);canvas.width=scene.width=Math.round(width*dpr);canvas.height=scene.height=Math.round(height*dpr);invalidate();}
+new ResizeObserver(resize).observe($('view'));
+function fit(box){if(!box){box=state.layers.filter(l=>l.visible&&l.loaded).reduce((b,l)=>union(b,l.bounds),null);}if(!box){state.view={x:0,y:0,zoom:3};}else state.view={x:(box.x0+box.x1)/2,y:(box.y0+box.y1)/2,zoom:Math.min(100,Math.max(.002,Math.min((width-100)/Math.max(10,box.x1-box.x0),(height-140)/Math.max(10,box.y1-box.y0))))};invalidate();}
+function zoom(factor,p={x:width/2,y:height/2}){const before=world(p);state.view.zoom=Math.max(.0001,Math.min(250,state.view.zoom*factor));const after=world(p);state.view.x+=before.x-after.x;state.view.y+=before.y-after.y;invalidate();}
+function setActive(slot){state.active=slot;state.draw=[];state.pair=[];state.pointer=null;renderLayers();updateToolUI();invalidate(false);}
+function renderLayers(){
+ $('layers').innerHTML=state.layers.map((l,i)=>`<div class="layer ${state.active===i?'editing':''}"><div class="row"><input type="checkbox" data-visible="${i}" ${l.visible?'checked':''} aria-label="Show ${i?'pedestrian':'road'} layer"><span class="grow"><span class="dot" style="background:var(--${i?'ped':'road'})"></span>${i?'Pedestrians':'Road network'}</span><input type="radio" name="activeLayer" data-active="${i}" ${state.active===i?'checked':''} aria-label="Edit ${i?'pedestrian':'road'} layer"></div><div class="filename" title="${esc(l.name)}">${l.loaded?esc(l.name)+(l.dirty.size?' • edited':''):'No file loaded'}</div><div class="stats">${l.loaded?l.node.size.toLocaleString()+' pts · '+l.way.size.toLocaleString()+' ways':'Start empty or open an OSM file'}</div><div class="row"><button data-open="${i}">Open</button><button data-new="${i}">New</button><button class="grow" data-export="${i}" ${l.loaded?'':'disabled'}>↓ Export</button></div><input type="range" data-opacity="${i}" min="0" max="1" step="0.05" value="${l.opacity}" style="margin-top:12px" aria-label="${i?'Pedestrian':'Road'} opacity"></div>`).join('');
+ $('layers').querySelectorAll('[data-visible]').forEach(el=>el.onchange=()=>{state.layers[el.dataset.visible].visible=el.checked;state.hits=null;invalidate();});
+ $('layers').querySelectorAll('[data-active]').forEach(el=>el.onchange=()=>setActive(+el.dataset.active));
+ $('layers').querySelectorAll('[data-opacity]').forEach(el=>el.oninput=()=>{state.layers[el.dataset.opacity].opacity=+el.value;invalidate();});
+ $('layers').querySelectorAll('[data-open]').forEach(el=>el.onclick=()=>pickFiles(+el.dataset.open));
+ $('layers').querySelectorAll('[data-new]').forEach(el=>el.onclick=()=>newLayer(+el.dataset.new));
+ $('layers').querySelectorAll('[data-export]').forEach(el=>el.onclick=()=>downloadLayer(+el.dataset.export));
+ $('undo').disabled=!active().undo.length;$('redo').disabled=!active().redo.length;
+ $('welcome').classList.toggle('hidden',state.layers.some(l=>l.loaded));
+ renderTypeFilters();refreshDrawingChoices();
+}
+let requestedSlot=null,toolDefaultsSlot=0;
+function pickFiles(slot=null){requestedSlot=slot;$('files').multiple=slot===null;$('files').value='';$('files').click();}
+async function loadFiles(files,slot=null){if(state.loading)return;let loaded=0;try{for(const file of files){const target=slot??(/pedestrian|walkway|footway/i.test(file.name)?1:0);if(state.layers[target].dirty.size&&!confirm('Replace '+state.layers[target].name+'? Download first to keep your edits.'))continue;busy(true,'Opening '+file.name,'Reading local file…');await pause();const layer=await parseOSM(await file.text(),target,file.name);state.layers[target]=layer;state.active=target;state.selection=null;state.nodeContext=null;state.draw=[];state.pair=[];loaded++;}renderLayers();renderInspector();updateToolUI();if(loaded){fit();notify('Loaded '+loaded+' map'+(loaded===1?'':'s')+'. Scroll to zoom; click to inspect.');}}catch(error){notify(error.message);console.error(error);}finally{busy(false);renderLayers();invalidate();}}
+function newLayer(slot){const old=state.layers[slot];if(old.dirty.size&&!confirm('Replace this layer? Download first to keep your edits.'))return;const l=emptyLayer(slot);l.loaded=true;l.close=l.source.indexOf('</osm>');l.insert={node:l.close,way:l.close,relation:l.close};state.layers[slot]=l;setActive(slot);state.selection=null;renderInspector();if(!state.layers[1-slot].loaded)fit();notify('Empty '+(slot?'pedestrian':'road')+' layer ready.');}
+function setMode(mode){state.mode=mode;state.draw=[];state.pair=[];state.pointer=null;state.hits=null;if(mode!=='select'){if(!active().loaded)newLayer(state.active);if(!active().visible){active().visible=true;renderLayers();}if(state.active!==toolDefaultsSlot){$('laneSubtype').value=state.active?'walkway':'road';$('boundType').value=state.active?'virtual':'road_border';$('drawType').value=state.active?'virtual':'road_border';$('laneWidth').value=state.active?'1.5':'3.5';toolDefaultsSlot=state.active;}}refreshDrawingChoices();updateToolUI();invalidate(false);}
+function updateToolUI(){document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===state.mode));$('wayOptions').classList.toggle('hidden',state.mode!=='way');$('laneOptions').classList.toggle('hidden',!['lane','pair'].includes(state.mode));$('widthOptions').classList.toggle('hidden',state.mode!=='lane');$('elevationField').classList.toggle('hidden',!['way','lane'].includes(state.mode));$('drawActions').classList.toggle('hidden',state.mode==='select');$('finishDraw').textContent=state.mode==='pair'?'Create lanelet':'Finish';$('finishDraw').disabled=state.mode==='pair'?state.pair.length!==2:state.draw.length<2;$('drawHint').textContent=state.mode==='pair'?'Pick bounds in the active layer. Left/right roles determine travel direction.':state.mode==='lane'?'Draw the centerline in travel direction. Enter finishes; Esc cancels.':'Click to add vertices. Enter finishes; Esc cancels.';$('pairHint').textContent=state.mode==='pair'?`Left: ${state.pair[0]?.id??'click a way'} · Right: ${state.pair[1]?.id??'click a way'}`:'';$('modePill').textContent={select:'SELECT / INSPECT',way:'DRAW / WAY',lane:'DRAW / LANELET',pair:'PICK / LEFT + RIGHT'}[state.mode];canvas.style.cursor=state.mode==='select'?'default':'crosshair';}
+// Editing commands store only the primitives they touch, so undo does not copy maps.
+function changeFor(layer,e,xml){return{kind:e.kind,id:e.id,before:e.deleted?null:elementXML(layer,e),after:xml};}
+function createChange(kind,id,xml){return{kind,id,before:null,after:xml};}
+function nextID(layer){return String(layer.next--);}
+function xmlNode(id,p,ele=0){const gps=unproject(p);return `<node id="${id}" lat="${gps.lat.toFixed(11)}" lon="${gps.lon.toFixed(11)}"><tag k="ele" v="${esc(ele)}"/></node>`;}
+function xmlTags(tags){return Object.entries(tags).map(([k,v])=>`<tag k="${esc(k)}" v="${esc(v)}"/>`).join('');}
+function xmlWay(id,refs,tags){return `<way id="${id}">${refs.map(ref=>`<nd ref="${ref}"/>`).join('')}${xmlTags(tags)}</way>`;}
+function xmlRelation(id,members,tags){return `<relation id="${id}">${members.map(m=>`<member type="${esc(m.type)}" ref="${esc(m.ref)}" role="${esc(m.role)}"/>`).join('')}${xmlTags(tags)}</relation>`;}
+async function applyCommand(layer,command,reverse=false){
+ for(const change of command.changes){const xml=reverse?change.before:change.after;let e=layer[change.kind].get(change.id);
+  if(xml===null){if(e)e.deleted=true;}else {const data=decodeElement(readXML(xml).documentElement,e?.start??-1,e?.end??-1);if(e)Object.assign(e,data,{deleted:false});else{e=data;layer[e.kind].set(e.id,e);}e.xml=e.start>=0&&xml===layer.source.slice(e.start,e.end)?null:xml;}
+  if(e){const key=e.kind+'/'+e.id;if(e.start<0&&e.deleted||e.start>=0&&!e.deleted&&e.xml===null)layer.dirty.delete(key);else layer.dirty.set(key,e);}
+ }
+ if(command.geometry){const big=layer.way.size>30000;if(big){busy(true,'Updating geometry…','Rebuilding the spatial index');await pause();}try{await buildGeometry(layer);}finally{if(big)busy(false);}}
+ if(!command.geometry)refreshTypeCatalog(layer);
+ state.hits=null;renderLayers();renderInspector();invalidate();
+}
+async function commit(layer,changes,label,geometry=true){if(!changes.length)return;const command={changes,label,geometry};await applyCommand(layer,command);layer.undo.push(command);layer.redo=[];if(layer.undo.length>100)layer.undo.shift();renderLayers();}
+async function undo(redo=false){if(state.loading)return;const l=active(),from=redo?l.redo:l.undo,to=redo?l.undo:l.redo,cmd=from.pop();if(!cmd)return;state.draw=[];state.pair=[];await applyCommand(l,cmd,!redo);to.push(cmd);renderLayers();updateToolUI();notify((redo?'Redid: ':'Undid: ')+cmd.label);}
+function selection(){const s=state.selection;return s?{layer:state.layers[s.slot],e:alive(state.layers[s.slot],s.kind,s.id)}:{};}
+function select(layer,e,focus=false,context=null){if(!e)return;connectionHover=null;if(state.active!==layer.slot){state.draw=[];state.pair=[];state.pointer=null;updateToolUI();}state.selection={slot:layer.slot,kind:e.kind,id:e.id};state.nodeContext=context;state.active=layer.slot;renderLayers();renderInspector();if(focus)fit(e.kind==='node'?{x0:e.x-10,y0:e.y-10,x1:e.x+10,y1:e.y+10}:e.box);invalidate(false);}
+function parentsOf(layer,e){const parents=[];if(e.kind==='node')for(const w of layer.way.values()){if(!w.deleted&&w.refs.includes(e.id))parents.push(w);}for(const r of layer.relation.values())if(!r.deleted&&r.members.some(m=>m.type===e.kind&&m.ref===e.id))parents.push(r);return parents;}
+function renderInspector(){
+ const {layer,e}=selection();if(!e){state.selection=null;$('inspector').className='empty-inspector';$('inspector').innerHTML='<strong>Select an element.</strong>Click a boundary or lanelet to inspect its tags and geometry.<br><br>Click again to cycle overlapping elements. Hold <kbd>Alt</kbd> to prefer lanelets.<br><br>Select a way to drag its points. <kbd>Shift</kbd> + click a selected segment to insert a point.';return;}
+ const tags=e.tags||tagsOf(elementDOM(layer,e)),parents=parentsOf(layer,e);$('inspector').className='';
+ let geometry='';
+ if(e.kind==='node'){const gps=unproject(e);geometry=`<section><h2>Point coordinates</h2><label class="field">Latitude<input id="nodeLat" type="number" step="any" value="${gps.lat.toFixed(11)}"></label><label class="field">Longitude<input id="nodeLon" type="number" step="any" value="${gps.lon.toFixed(11)}"></label><button id="saveCoords" class="full">Apply coordinates</button>${state.nodeContext?'<button id="removeVertex" class="full danger" style="margin-top:8px">Remove vertex from selected way</button>':''}<p class="hint" style="margin-top:8px">Moving a shared point updates every connected way.</p></section>`;}
+ if(e.kind==='way'){const ps=points(layer,e),length=ps.slice(1).reduce((s,p,i)=>s+dist(ps[i],p),0);geometry=`<section><h2>Way geometry</h2><p class="hint">${e.refs.length} points · ${length.toFixed(1)} m<br>Drag a vertex to move it. Shift + click a segment to insert a vertex.</p><div class="row" style="margin-top:10px"><button id="reverseWay" class="grow">Reverse direction</button><button id="closeWay">Close</button></div><p class="hint" style="margin-top:8px">This reverses raw point order. Lanelet direction follows its left/right boundary roles.</p><details style="margin-top:10px"><summary>Point references</summary>${e.refs.slice(0,100).map(id=>`<div class="memberline"><button data-ref-kind="node" data-ref-id="${esc(id)}">node ${esc(id)}</button></div>`).join('')}${e.refs.length>100?'<p class="hint">First 100 shown. Search to find any other ID.</p>':''}</details></section>`;}
+ if(e.kind==='relation'){geometry=`<section><h2>Relation members</h2>${e.members.map(m=>`<div class="memberline"><span style="width:78px">${esc(m.role||'(no role)')}</span><button class="grow" data-ref-kind="${esc(m.type)}" data-ref-id="${esc(m.ref)}">${esc(m.type)} ${esc(m.ref)}</button></div>`).join('')}<details style="margin-top:12px"><summary>Edit members</summary><p class="hint">One line per member: type, ID, role. Keep regulatory elements and boundary references intact.</p><textarea id="memberText" rows="6" style="width:100%;margin:8px 0;font:11px ui-monospace,monospace">${esc(e.members.map(m=>[m.type,m.ref,m.role].join(', ')).join('\n'))}</textarea><button id="saveMembers" class="full">Apply members</button></details></section>`;}
+ $('inspector').innerHTML=`<section><div class="row"><span class="chip">${esc(e.kind==='relation'?(tags.type||'relation'):e.kind)}</span><span class="spacer"></span><small>${layer.slot?'Pedestrians':'Road network'}</small></div><h3 id="selectionTitle">${esc(e.id)}</h3>${!passesTypeFilters(e)?'<p class="hint">Hidden by type filters.</p>':''}<p class="hint">${esc(tags.name||tags.subtype||tags.type||'Untagged point')}</p><div class="row" style="margin-top:12px"><button id="focusSelection" class="grow">Zoom to element</button><button id="deleteSelection" class="danger">Delete</button></div></section>${e.kind==='relation'&&tags.type==='lanelet'?'<section id="laneConnections"></section>':''}<section><h2>Tags & type</h2><div id="tagRows"></div><div class="row" style="margin-top:10px"><button id="addTag">+ Tag</button><button id="saveTags" class="primary grow">Apply tags</button></div><p class="hint" style="margin-top:9px">Choose type and subtype from the lists. Not set removes either tag; Custom… lets you enter another value. Other tags stay editable as text.</p></section>${geometry}<section><h2>Used by ${parents.length} element${parents.length===1?'':'s'}</h2>${parents.slice(0,40).map(p=>`<button class="result" data-ref-kind="${p.kind}" data-ref-id="${esc(p.id)}">${p.kind==='relation'?(esc(p.tags.type)||'relation'):'way'} ${esc(p.id)}</button>`).join('')}${parents.length>40?'<p class="hint">First 40 shown.</p>':''}</section>`;
+ const entries=Object.entries(tags).sort(([a],[b])=>(a==='type'?-2:a==='subtype'?-1:0)-(b==='type'?-2:b==='subtype'?-1:0));for(const [k,v] of entries)addTagRow(k,v);
+ if(e.kind!=='node')for(const key of ['type','subtype'])if(!entries.some(([k])=>k===key))addTagRow(key,'');
+ $('addTag').onclick=()=>addTagRow('','');$('saveTags').onclick=saveTags;$('deleteSelection').onclick=deleteSelection;$('focusSelection').onclick=()=>select(layer,e,true,state.nodeContext);
+ $('inspector').querySelectorAll('[data-ref-kind]').forEach(b=>b.onclick=()=>{const target=alive(layer,b.dataset.refKind,b.dataset.refId);if(target)select(layer,target,false,e.kind==='way'?e.id:null);else notify('Missing reference: '+b.dataset.refKind+' '+b.dataset.refId);});
+ if(e.kind==='node'){$('saveCoords').onclick=async()=>{const lat=Number($('nodeLat').value),lon=Number($('nodeLon').value);if(!$('nodeLat').value||!$('nodeLon').value||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return notify('Enter valid latitude and longitude.');await moveNode(layer,e,project(lat,lon));};if($('removeVertex'))$('removeVertex').onclick=removeVertex;}
+ if(e.kind==='way'){$('reverseWay').onclick=()=>editWayRefs(layer,e,e.refs.slice().reverse(),'Reverse way');$('closeWay').onclick=()=>{if(e.refs[0]===e.refs.at(-1))return notify('This way is already closed.');if(e.refs.length<3)return notify('A closed way needs at least three distinct points.');editWayRefs(layer,e,[...e.refs,e.refs[0]],'Close way');};}
+ if(e.kind==='relation')$('saveMembers').onclick=saveMembers;
+ updateConnectionsPanel();
+}
+function currentTagType(){
+ const row=Array.from($('tagRows').children).find(row=>row.querySelector('.tag-key').value.trim()==='type');
+ return row?choiceValue(row.querySelector('.tag-value')):'';
+}
+function refreshTagSubtypes(){
+ const kind=selection().e?.kind||'way',type=currentTagType();
+ for(const row of $('tagRows').children)if(row.querySelector('.tag-key').value.trim()==='subtype'){
+  const control=row.querySelector('.tag-value');
+  configureChoice(control,typeOptions(kind,'subtype',type),choiceValue(control));
+ }
+}
+function makeTagValue(row,key,value){
+ const old=row.querySelector('.value-editor');
+ const host=document.createElement('div');host.className='value-editor';
+ const dropdown=key==='type'||key==='subtype';
+ row.classList.toggle('tag-choice',dropdown);
+ const control=document.createElement(dropdown?'select':'input');control.className='tag-value';
+ control.setAttribute('aria-label',(key||'Tag')+' value');host.appendChild(control);
+ if(old)old.replaceWith(host);else row.querySelector('button').before(host);
+ if(dropdown)configureChoice(control,typeOptions(selection().e?.kind||'way',key,currentTagType()),value,key==='type'?refreshTagSubtypes:()=>{});
+ else {control.value=value;control.placeholder='value';}
+}
+function addTagRow(k,v){
+ const row=document.createElement('div');row.className='tag-row';
+ row.innerHTML=`<input class="tag-key" value="${esc(k)}" placeholder="key" aria-label="Tag key"><button title="Remove tag" aria-label="Remove tag">×</button>`;
+ $('tagRows').appendChild(row);makeTagValue(row,k,v);
+ row.querySelector('button').onclick=()=>{row.remove();refreshTagSubtypes();};
+ row.querySelector('.tag-key').onchange=()=>{
+  const value=choiceValue(row.querySelector('.tag-value'));
+  makeTagValue(row,row.querySelector('.tag-key').value.trim(),value);refreshTagSubtypes();
+ };
+}
+async function saveTags(){
+ const {layer,e}=selection();if(!e)return;
+ const tags=Object.create(null),seen=new Set();
+ for(const row of $('tagRows').children){
+  const k=row.querySelector('.tag-key').value.trim(),control=row.querySelector('.tag-value'),v=choiceValue(control);
+  if(!k)return notify('Each tag needs a key; remove unused rows.');
+  if(seen.has(k))return notify('Duplicate tag: '+k);seen.add(k);
+  if(control.value===CUSTOM_OPTION&&!v.trim())return notify('Enter a custom value or choose an option.');
+  if((k==='type'||k==='subtype')&&!v)continue;
+  tags[k]=v;
+ }
+ const el=elementDOM(layer,e);
+ for(const c of Array.from(el.children))if(c.tagName==='tag')c.remove();
+ for(const [k,v] of Object.entries(tags)){const t=el.ownerDocument.createElement('tag');t.setAttribute('k',k);t.setAttribute('v',v);el.appendChild(t);}
+ await commit(layer,[changeFor(layer,e,serializer.serializeToString(el))],'Edit tags',false);
+ notify(passesTypeFilters(e)?'Tags updated.':'Tags updated. This element is hidden by type filters.');
+}
+function replacedRefs(layer,e,refs){const el=elementDOM(layer,e);for(const c of Array.from(el.children))if(c.tagName==='nd')c.remove();const anchor=el.firstChild;for(const ref of refs){const nd=el.ownerDocument.createElement('nd');nd.setAttribute('ref',ref);el.insertBefore(nd,anchor);}return serializer.serializeToString(el);}
+async function editWayRefs(layer,e,refs,label){await commit(layer,[changeFor(layer,e,replacedRefs(layer,e,refs))],label);}
+async function saveMembers(){const {layer,e}=selection();if(!e)return;const members=[];for(const line of $('memberText').value.split('\n').filter(l=>l.trim())){const [type,ref,...rest]=line.split(',').map(s=>s.trim()),role=rest.join(',');if(!kinds.includes(type)||!alive(layer,type,ref))return notify('Unknown member: '+line);members.push({type,ref,role});}if(e.tags.type==='lanelet'){for(const role of ['left','right'])if(members.filter(m=>m.type==='way'&&m.role===role).length!==1)return notify('A lanelet needs exactly one left way and one right way.');}
+ const el=elementDOM(layer,e),original=Array.from(el.children).filter(c=>c.tagName==='member');for(const c of original)c.remove();const anchor=el.firstChild;for(const m of members){const previous=original.find(c=>c.getAttribute('type')===m.type&&c.getAttribute('ref')===m.ref&&c.getAttribute('role')===m.role);const child=previous||el.ownerDocument.createElement('member');for(const [k,v] of Object.entries(m))child.setAttribute(k,v);el.insertBefore(child,anchor);}await commit(layer,[changeFor(layer,e,serializer.serializeToString(el))],'Edit relation members');notify('Relation updated.');}
+async function deleteSelection(){const {layer,e}=selection();if(!e)return;const parents=parentsOf(layer,e);if(parents.length)return notify('Referenced by '+parents.length+' element(s). Remove those references before deleting.');await commit(layer,[changeFor(layer,e,null)],'Delete '+e.kind,e.kind!=='node');state.selection=null;renderInspector();notify('Element deleted. Undo restores it.');}
+async function moveNode(layer,e,p){const el=elementDOM(layer,e),gps=unproject(p);if(Math.abs(gps.lat)>90||Math.abs(gps.lon)>180)return notify('Point would be outside valid latitude/longitude bounds.');el.setAttribute('lat',gps.lat.toFixed(11));el.setAttribute('lon',gps.lon.toFixed(11));await commit(layer,[changeFor(layer,e,serializer.serializeToString(el))],'Move point');}
+async function removeVertex(){const {layer,e}=selection(),way=alive(layer,'way',state.nodeContext);if(!way)return;const refs=way.refs.filter(id=>id!==e.id);if(new Set(refs).size<2)return notify('A way must retain at least two distinct points.');await editWayRefs(layer,way,refs,'Remove vertex');select(layer,way);}
+function segmentDistance(p,a,b){const dx=b.x-a.x,dy=b.y-a.y,t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy||1)));const point={x:a.x+t*dx,y:a.y+t*dy};return{distance:dist(p,point),point,t};}
+function inside(p,polygon){let result=false;for(let i=0,j=polygon.length-1;i<polygon.length;j=i++){const a=polygon[i],b=polygon[j];if((a.y>p.y)!==(b.y>p.y)&&p.x<(b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x)result=!result;}return result;}
+function nearestNode(layer,p,radius=10/state.view.zoom,exclude=null){const b={x0:p.x-radius,y0:p.y-radius,x1:p.x+radius,y1:p.y+radius};let best=null,bestD=radius;const check=n=>{if(n&&n.id!==exclude){const d=dist(p,n);if(d<bestD){bestD=d;best=n;}}};for(const e of query(layer,b))if(e.kind==='way'&&elementVisible(layer,e))for(const id of e.refs)check(alive(layer,'node',id));if(!layer.way.size)for(const n of layer.node.values())if(!n.deleted)check(n);return best;}
+function snapPoint(p,disabled=false){if($('snap').checked&&!disabled){const n=nearestNode(active(),p);if(n)return{x:n.x,y:n.y,snap:n.id};}return p;}
+function hitsAt(p,preferRelations=false,onlyActive=false){const radius=8/state.view.zoom,b={x0:p.x-radius,y0:p.y-radius,x1:p.x+radius,y1:p.y+radius},hits=[];for(const l of state.layers){if(!l.visible||!l.loaded||l.opacity===0||onlyActive&&l!==active())continue;for(const e of query(l,b)){if(!elementVisible(l,e))continue;if(e.kind==='way'){const ps=points(l,e);let d=Infinity;for(let i=1;i<ps.length;i++)d=Math.min(d,segmentDistance(p,ps[i-1],ps[i]).distance);if(d<radius)hits.push({layer:l,e,d,rank:preferRelations?1:0});}else if(!onlyActive&&e.tags.type==='lanelet'&&inside(p,lanePolygon(l,e)))hits.push({layer:l,e,d:0,rank:preferRelations?0:1});}}return hits.sort((a,b)=>a.rank-b.rank||a.d-b.d||a.layer.slot-b.layer.slot||a.e.id.localeCompare(b.e.id));}
+function handleAt(p){const {layer,e}=selection();if(!elementVisible(layer,e))return null;let ps=[];if(e.kind==='way')ps=points(layer,e);else if(e.kind==='node')ps=[e];let best=null,d=8/state.view.zoom;for(const n of ps){const x=dist(p,n);if(x<d){d=x;best=n;}}return best?{layer,node:best,context:e.kind==='way'?e.id:state.nodeContext}:null;}
+async function insertVertex(p){const {layer,e}=selection();if(e?.kind!=='way'||!elementVisible(layer,e))return false;const ps=points(layer,e);let best=null;for(let i=1;i<ps.length;i++){const candidate=segmentDistance(p,ps[i-1],ps[i]);if(!best||candidate.distance<best.distance)best={...candidate,index:i};}if(!best||best.distance>10/state.view.zoom)return false;const id=nextID(layer),refs=e.refs.slice();refs.splice(best.index,0,id);const before=tagsOf(elementDOM(layer,ps[best.index-1])).ele||0,after=tagsOf(elementDOM(layer,ps[best.index])).ele||before,ele=Number(before)+(Number(after)-Number(before))*best.t;await commit(layer,[createChange('node',id,xmlNode(id,best.point,ele)),changeFor(layer,e,replacedRefs(layer,e,refs))],'Insert vertex');return true;}
+function laneTags(subtype){const tags={type:'lanelet',subtype,location:'urban',one_way:'yes'};if(['walkway','crosswalk'].includes(subtype))Object.assign(tags,{'one_way:pedestrian':'yes','participant:pedestrian':'yes','participant:vehicle':'no','participant:bicycle':'no'});return tags;}
+function offsetLine(ps,offset){return ps.map((p,i)=>{const a=ps[Math.max(0,i-1)],b=ps[Math.min(ps.length-1,i+1)];const before=i?{x:p.x-a.x,y:p.y-a.y}:{x:b.x-p.x,y:b.y-p.y},after=i<ps.length-1?{x:b.x-p.x,y:b.y-p.y}:before;const l1=Math.hypot(before.x,before.y),l2=Math.hypot(after.x,after.y);if(l1<1e-6||l2<1e-6)throw Error('Consecutive vertices must be distinct.');const n1={x:-before.y/l1,y:before.x/l1},n2={x:-after.y/l2,y:after.x/l2},den=1+n1.x*n2.x+n1.y*n2.y;if(den<.15)throw Error('Turn too sharp for an offset lanelet. Use manually drawn bounds.');return{x:p.x+offset*(n1.x+n2.x)/den,y:p.y+offset*(n1.y+n2.y)/den};});}
+function segmentsCross(a,b,c,d){const cross=(p,q,r)=>(q.x-p.x)*(r.y-p.y)-(q.y-p.y)*(r.x-p.x);return cross(a,b,c)*cross(a,b,d)<-1e-10&&cross(c,d,a)*cross(c,d,b)<-1e-10;}
+function polygonValid(ps){if(ps.length<3)return false;let area=0;for(let i=0;i<ps.length;i++){const a=ps[i],b=ps[(i+1)%ps.length];area+=a.x*b.y-b.x*a.y;for(let j=i+2;j<ps.length;j++){if(i===0&&j===ps.length-1)continue;if(segmentsCross(a,b,ps[j],ps[(j+1)%ps.length]))return false;}}return Math.abs(area)>1e-4;}
+function addWay(layer,ps,tags,changes,{reuse=true,snapGenerated=false}={}){const refs=[],created=[];for(const p of ps){let id=reuse?p.snap:null;if(!id&&snapGenerated&&$('snap').checked)id=nearestNode(layer,p,Math.min(.15,8/state.view.zoom))?.id;if(!id){const existing=created.find(n=>dist(n,p)<1e-7);if(existing)id=existing.id;else{id=nextID(layer);changes.push(createChange('node',id,xmlNode(id,p,Number($('drawElevation').value)||0)));created.push({...p,id});}}refs.push(id);}if(new Set(refs).size<2)throw Error('A way needs at least two distinct points.');const id=nextID(layer);changes.push(createChange('way',id,xmlWay(id,refs,tags)));return id;}
+async function finishDraw(){if(state.loading)return;const l=active(),changes=[];let id,kind='way';try{
+ if(['lane','pair'].includes(state.mode)&&!choiceValue($('laneSubtype')).trim())throw Error('Choose a lanelet subtype.');
+ if(state.mode==='pair'){if(state.pair.length!==2)return;const [left,right]=state.pair,b=laneBounds(l,{members:[{type:'way',ref:left.id,role:'left'},{type:'way',ref:right.id,role:'right'}]});if(!b||!polygonValid([...b.left,...b.right.slice().reverse()]))throw Error('Bounds form a degenerate or crossing lanelet. Check the selected ways.');id=nextID(l);kind='relation';changes.push(createChange(kind,id,xmlRelation(id,[{type:'way',ref:left.id,role:'left'},{type:'way',ref:right.id,role:'right'}],laneTags(choiceValue($('laneSubtype')).trim()))));
+ }else{const ps=state.draw;if(ps.length<2)return;if(ps.length>2000)throw Error('Finish this segment before adding more vertices.');if(state.mode==='way'){const type=choiceValue($('drawType')).trim();if(!type)throw Error('Choose a way type.');const tags={type};if(choiceValue($('drawSubtype')).trim())tags.subtype=choiceValue($('drawSubtype')).trim();id=addWay(l,ps,tags,changes);
+ }else if(state.mode==='lane'){const laneWidth=Number($('laneWidth').value);if(!Number.isFinite(laneWidth)||laneWidth<.2||laneWidth>100)throw Error('Lanelet width must be between 0.2 and 100 metres.');const type=choiceValue($('boundType')).trim();if(!type)throw Error('Choose a boundary type.');const left=offsetLine(ps,laneWidth/2),right=offsetLine(ps,-laneWidth/2);if(!polygonValid([...left,...right.slice().reverse()]))throw Error('This turn makes the bounds cross. Adjust the centerline or reduce the width.');const leftID=addWay(l,left,{type},changes,{snapGenerated:true}),rightID=addWay(l,right,{type},changes,{snapGenerated:true}),centerID=addWay(l,ps,{type:'virtual',subtype:'centerline'},changes);id=nextID(l);kind='relation';changes.push(createChange(kind,id,xmlRelation(id,[{type:'way',ref:leftID,role:'left'},{type:'way',ref:rightID,role:'right'},{type:'way',ref:centerID,role:'centerline'}],laneTags(choiceValue($('laneSubtype')).trim()))));}}
+ if(!id)return;await commit(l,changes,kind==='relation'?'Create lanelet':'Draw way');setMode('select');select(l,alive(l,kind,id));notify(kind==='relation'?'Lanelet created.':'Way created.');
+ }catch(error){notify(error.message);}}
+function exportBlob(layer){
+ const patches=[],added={node:[],way:[],relation:[]};for(const e of layer.dirty.values()){if(e.start<0){if(!e.deleted)added[e.kind].push(elementXML(layer,e)+'\n');}else patches.push({start:e.start,end:e.end,text:e.deleted?'':elementXML(layer,e)});}
+ for(const kind of kinds)if(added[kind].length)patches.push({start:layer.insert[kind],end:layer.insert[kind],text:'\n'+added[kind].join('')});
+ // Bounds are optional; omit stale bounds after coordinate or node edits.
+ if([...layer.dirty.values()].some(e=>e.kind==='node'))for(const b of layer.boundsRanges)patches.push({...b,text:''});
+ patches.sort((a,b)=>a.start-b.start||a.end-b.end);const chunks=[];let cursor=0;for(const p of patches){chunks.push(layer.source.slice(cursor,p.start),p.text);cursor=p.end;}chunks.push(layer.source.slice(cursor));return new Blob(chunks,{type:'application/xml;charset=utf-8'});
+}
+function downloadLayer(slot){const l=state.layers[slot];if(!l.loaded)return;const url=URL.createObjectURL(exportBlob(l)),a=document.createElement('a');a.href=url;a.download=l.name.replace(/\.(osm|xml)$/i,'')+'.osm';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);notify('Downloaded '+a.download+'. Your original file is unchanged.');}
+async function validateLayer(layer){const issues=[];let total=0;const add=(e,message)=>{total++;if(issues.length<80)issues.push({e,message});};for(const e of layer.way.values()){if(e.deleted)continue;if(e.refs.length<2)add(e,'Way has fewer than two points');for(const id of e.refs)if(!alive(layer,'node',id))add(e,'Missing point '+id);}
+ let count=0;for(const e of layer.relation.values()){if(e.deleted)continue;for(const m of e.members)if(!alive(layer,m.type,m.ref))add(e,'Missing '+m.type+' '+m.ref);if(e.tags.type==='lanelet'){for(const role of ['left','right'])if(e.members.filter(m=>m.type==='way'&&m.role===role).length!==1)add(e,'Expected exactly one '+role+' boundary');const b=laneBounds(layer,e);if(b&&b.l.id===b.r.id)add(e,'Left and right are the same way');}if(++count%20000===0)await pause();}return{total,issues};}
+async function showValidation(){const l=active();if(!l.loaded)return notify('Open or create a map first.');busy(true,'Checking '+l.name,'Checking point and member references…');try{const {total,issues}=await validateLayer(l);$('issues').innerHTML=`<p class="hint" style="margin:10px 0">${total?total.toLocaleString()+' structural issues'+(total>80?' (first 80 shown)':''):'All references and required lanelet members are valid.'}<br>This check does not assess routing or traffic rules.</p>`;for(const {e,message} of issues){const b=document.createElement('button');b.className='result';b.textContent=e.kind+' '+e.id+': '+message;b.onclick=()=>select(l,e,true);$('issues').appendChild(b);}notify(total?total.toLocaleString()+' structural issues found.':'Map structure checks passed.');}finally{busy(false);}}
+function search(){const term=$('search').value.trim();if(!term)return;const matches=[],typed=term.match(/^(node|way|relation)[/\s:](-?\d+)$/),numeric=/^-?\d+$/.test(term);for(const l of [active(),state.layers[1-state.active]]){if(!l.loaded)continue;if(typed||numeric){for(const kind of typed?[typed[1]]:kinds){const e=alive(l,kind,typed?typed[2]:term);if(e)matches.push({l,e});}}else for(const kind of ['way','relation']){for(const e of l[kind].values()){if(e.deleted)continue;const at=term.indexOf('='),match=at>=0?e.tags[term.slice(0,at)]===term.slice(at+1):Object.entries(e.tags).some(([k,v])=>k.toLowerCase().includes(term.toLowerCase())||v.toLowerCase().includes(term.toLowerCase()));if(match){matches.push({l,e});if(matches.length>=40)break;}}if(matches.length>=40)break;}}
+ $('results').innerHTML='';for(const {l,e} of matches.slice(0,40)){const b=document.createElement('button');b.className='result';b.textContent=(l.slot?'Ped':'Road')+' · '+e.kind+' '+e.id+(e.tags?.name?' · '+e.tags.name:'');b.onclick=()=>{l.visible=true;select(l,e,true);};$('results').appendChild(b);}if(!matches.length)$('results').textContent='No matching elements.';if(matches.length===1){const {l,e}=matches[0];l.visible=true;select(l,e,true);}if(matches.length>=40){const p=document.createElement('p');p.className='hint';p.textContent='Showing the first 40 matches.';$('results').appendChild(p);}}
+let drag=null;
+function local(event){const r=canvas.getBoundingClientRect();return{x:event.clientX-r.left,y:event.clientY-r.top};}
+canvas.addEventListener('pointerdown',event=>{if(state.loading)return;canvas.focus();const p=local(event),w=world(p),pan=event.button!==0||state.space;canvas.setPointerCapture(event.pointerId);const h=!pan&&state.mode==='select'&&!event.shiftKey?handleAt(w):null;drag={p,last:p,startView:{...state.view},pan,handle:h,moved:false,shift:event.shiftKey,alt:event.altKey};if(h)drag.original={x:h.node.x,y:h.node.y};});
+canvas.addEventListener('pointermove',event=>{const p=local(event),w=world(p),gps=unproject(w);$('coords').textContent=gps.lat.toFixed(6)+', '+gps.lon.toFixed(6);if(drag){if(dist(p,drag.p)>3)drag.moved=true;if(drag.moved){if(drag.handle){const n=drag.handle.node;n.x=w.x;n.y=w.y;invalidate();}else{state.view.x=drag.startView.x-(p.x-drag.p.x)/state.view.zoom;state.view.y=drag.startView.y+(p.y-drag.p.y)/state.view.zoom;invalidate();}drag.last=p;return;}}if(['way','lane'].includes(state.mode)){state.pointer=snapPoint(w,event.altKey);invalidate(false);}else if(state.mode==='select')canvas.style.cursor=handleAt(w)?'grab':state.space?'grab':'default';});
+canvas.addEventListener('pointerup',async event=>{if(!drag)return;const d=drag;drag=null;if(canvas.hasPointerCapture(event.pointerId))canvas.releasePointerCapture(event.pointerId);const p=local(event),w=world(p);if(d.handle){const {layer,node,context}=d.handle;if(d.moved){const dest={x:node.x,y:node.y};Object.assign(node,d.original);await moveNode(layer,node,dest);}else select(layer,node,false,context);return;}if(d.pan||d.moved)return;if(state.mode==='select'){if(d.shift&&await insertVertex(w))return;const hits=hitsAt(w,d.alt),key=hits.map(h=>h.layer.slot+'/'+h.e.kind+'/'+h.e.id).join('|');let i=0;if(state.hits?.key===key&&dist(state.hits.p,p)<5)i=(state.hits.index+1)%Math.max(1,hits.length);state.hits={key,p,index:i};if(hits[i])select(hits[i].layer,hits[i].e);else{state.selection=null;state.nodeContext=null;renderInspector();invalidate(false);}}
+ else if(state.mode==='pair'){const hit=hitsAt(w,false,true).find(h=>h.e.kind==='way');if(!hit)return notify('Click a boundary way in the active layer.');if(state.pair.some(e=>e.id===hit.e.id))return notify('Choose a different way for the other boundary.');if(state.pair.length===2)state.pair=[];state.pair.push(hit.e);updateToolUI();invalidate(false);}
+ else {const point=snapPoint(w,event.altKey);if(!state.draw.length||dist(state.draw.at(-1),point)>1e-5)state.draw.push(point);updateToolUI();invalidate(false);}});
+canvas.addEventListener('pointercancel',()=>{if(drag?.handle)Object.assign(drag.handle.node,drag.original);drag=null;invalidate();});
+canvas.addEventListener('dblclick',event=>{event.preventDefault();if(['way','lane'].includes(state.mode))finishDraw();});
+canvas.addEventListener('wheel',event=>{event.preventDefault();if(!state.loading&&!drag)zoom(Math.exp(-Math.max(-200,Math.min(200,event.deltaY))*.002),local(event));},{passive:false});
+canvas.addEventListener('contextmenu',event=>event.preventDefault());
+canvas.addEventListener('pointerleave',()=>{if(!drag){state.pointer=null;invalidate(false);}});
+window.addEventListener('keydown',event=>{if(event.target.closest('input,textarea,select')||$('help').open||state.loading)return;const key=event.key.toLowerCase(),command=event.ctrlKey||event.metaKey;if(command&&key==='z'){event.preventDefault();undo(event.shiftKey);return;}if(command&&key==='y'){event.preventDefault();undo(true);return;}if(command)return;if(key===' '){event.preventDefault();state.space=true;canvas.style.cursor='grab';}else if(key==='escape'){setMode('select');}else if(key==='enter'&&state.mode!=='select'){event.preventDefault();finishDraw();}else if(key==='backspace'&&state.mode!=='select'){event.preventDefault();if(state.mode==='pair')state.pair.pop();else state.draw.pop();updateToolUI();invalidate(false);}else if(key==='delete'){event.preventDefault();deleteSelection();}else if(key==='f')fit();else if(key==='v')setMode('select');else if(key==='w')setMode('way');else if(key==='l')setMode('lane');else if(key==='b')setMode('pair');});
+window.addEventListener('keyup',e=>{if(e.key===' '){state.space=false;canvas.style.cursor='default';}});
+window.addEventListener('blur',()=>{state.space=false;});
+window.addEventListener('beforeunload',e=>{if(state.layers.some(l=>l.dirty.size)){e.preventDefault();e.returnValue='';}});
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+for(const id of ['showFills','showArrows','showNodes','showGrid'])$(id).onchange=()=>{state.hits=null;invalidate();};
+$('laneWidth').onchange=()=>invalidate(false);
+document.querySelectorAll('[data-filter-all]').forEach(b=>b.onclick=()=>filterGroup(b.dataset.filterAll,'all'));
+document.querySelectorAll('[data-filter-none]').forEach(b=>b.onclick=()=>filterGroup(b.dataset.filterNone,'none'));
+$('openBoth').onclick=()=>pickFiles();$('files').onchange=()=>loadFiles(Array.from($('files').files),requestedSlot);
+$('startEmpty').onclick=()=>newLayer(0);$('undo').onclick=()=>undo();$('redo').onclick=()=>undo(true);
+$('finishDraw').onclick=finishDraw;$('cancelDraw').onclick=()=>setMode('select');
+$('zoomIn').onclick=()=>zoom(1.5);$('zoomOut').onclick=()=>zoom(1/1.5);$('fit').onclick=()=>fit();
+$('helpButton').onclick=()=>$('help').showModal();$('closeHelp').onclick=()=>$('help').close();
+$('searchForm').onsubmit=e=>{e.preventDefault();search();};$('validate').onclick=showValidation;
+$('view').addEventListener('dragover',e=>{e.preventDefault();});$('view').addEventListener('drop',e=>{e.preventDefault();loadFiles(Array.from(e.dataTransfer.files).filter(f=>/\.(osm|xml)$/i.test(f.name)));});
+renderLayers();updateToolUI();resize();
+</script>
+</body>
+</html>
