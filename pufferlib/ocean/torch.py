@@ -156,9 +156,10 @@ class SceneEncoder(torch.nn.Module):
         if ego_dim not in (drive_obs.ego_features("classic"), drive_obs.ego_features("jerk")):
             raise ValueError(f"Unsupported Drive ego dimension {ego_dim}")
         # All pose, speed and selected-command history belongs to this one token.
-        self.ego_state_indices = list(range(10, 17)) + list(range(23, ego_dim))
-        self.goal_indices = [17, 18, 21, 22]
-        self.next_goal_indices = [19, 20, 21, 22]
+        goal = drive_obs.GOAL_START
+        self.ego_state_indices = list(range(10, goal)) + list(range(drive_obs.LANE_START, ego_dim))
+        self.goal_indices = [goal, goal + 1, goal + 4, goal + 5]
+        self.next_goal_indices = [goal + 2, goal + 3, goal + 4, goal + 5]
         self.reward_pref_indices = [0, 1, *range(3, 10), 2]
         self.map_proj = torch.nn.Sequential(
             torch.nn.Linear(14, hidden_dim),

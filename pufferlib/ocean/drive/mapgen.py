@@ -152,6 +152,8 @@ class Entity(Structure):
         ("hidden_vehicles_update_step", c_int),
         ("random_goal_stops_enabled", c_ubyte),
         ("intermediate_stop", c_ubyte),
+        ("reverse_enabled", c_ubyte),
+        ("reverse_steps", c_ubyte),
     ]
 
 class StaticRoadEntity(Structure):
@@ -210,24 +212,25 @@ PARKED_MIN_OVERHANG = 0.20
 PARKED_MAX_BORDER_GAP = 0.50
 PARKED_BORDER_DEVIATION = 0.10  # Maximum bend across a full parking position.
 
+# Weight, top speed (km/h), (width, length, height) in metres, reverse probability.
 VEHICLE_PROFILES = [
-    (0.30, 65, (1.90, 4.82, 1.46)),  # sedans
-    (0.20, 45, (2.50, 5.00, 1.69)),  # Lexus 450h
-    (0.20, 60, (2.00, 5.02, 1.78)),  # SUVs
-    (0.05, 55, (2.03, 5.88, 1.97)),  # pickup trucks
-    (0.07, 60, (1.95, 5.40, 1.97)),  # vans
-    (0.06, 45, (2.55, 10.00, 2.30)), # buses
-    (0.03, 55, (2.55, 8.00, 3.60)),  # trucks
-    (0.03, 20, (0.60, 1.80, 1.10)),  # bicycles
-    (0.03, 80, (0.80, 2.20, 1.25)),  # motorcycles
-    (0.03, 20, (2.30, 6.40, 3.00)),  # street maintenance vehicle
+    (0.30, 65, (1.90, 4.82, 1.46), 0.5),  # sedans
+    (0.20, 45, (2.50, 5.00, 1.69), 0.5),  # Lexus 450h
+    (0.20, 60, (2.00, 5.02, 1.78), 0.5),  # SUVs
+    (0.05, 55, (2.03, 5.88, 1.97), 0.5),  # pickup trucks
+    (0.07, 60, (1.95, 5.40, 1.97), 0.5),  # vans
+    (0.06, 45, (2.55, 10.00, 2.30), 1.0), # buses
+    (0.03, 55, (2.55, 8.00, 3.60), 1.0),  # trucks
+    (0.03, 20, (0.60, 1.80, 1.10), 0.5),  # bicycles
+    (0.03, 80, (0.80, 2.20, 1.25), 0.5),  # motorcycles
+    (0.03, 20, (2.30, 6.40, 3.00), 1.0),  # street maintenance vehicle
 ]
 
-vehicle_weights = [w for w, _, _ in VEHICLE_PROFILES]
+vehicle_weights = [profile[0] for profile in VEHICLE_PROFILES]
 
 # Parked slots contain vehicles; pedestrians have their own fixed population.
 STATIONARY_OBJECT_PROFILES = list(VEHICLE_PROFILES)
-stationary_object_weights = [w for w, _, _ in STATIONARY_OBJECT_PROFILES]
+stationary_object_weights = [profile[0] for profile in STATIONARY_OBJECT_PROFILES]
 
 # TODO: Different traffic rules based on vehicle, e.g. different
 # rules for buses and bicycles
@@ -1450,6 +1453,8 @@ def save_map_binary(map_tuple, path):
                 raw_type |= 0x800  # MAP_OBSERVATION_ERRORS_FLAG
             if is_object and ent.random_goal_stops_enabled:
                 raw_type |= 0x2000  # MAP_RANDOM_GOAL_STOPS_FLAG
+            if is_object and ent.reverse_enabled:
+                raw_type |= 0x4000  # MAP_REVERSE_ENABLED_FLAG
             if ent.type == TRAFFIC_LIGHT_STOP_LINE and getattr(ent, "traffic_light_off_type", 0) == STOP_SIGN:
                 raw_type |= TRAFFIC_LIGHT_YIELD_FLAG
             f.write(struct.pack("ii", raw_type, size))

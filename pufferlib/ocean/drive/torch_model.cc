@@ -428,10 +428,11 @@ TORCH_MODULE(SceneEncoderBlock);
 struct SceneEncoderImpl : torch::nn::Module {
     SceneEncoderImpl(int64_t ego_dim_, int64_t hidden_dim_, int num_blocks)
         : ego_dim(ego_dim_), hidden_dim(hidden_dim_) {
-        for (int i = 10; i < 17; i++) ego_state_indices.push_back(i);
-        for (int i = 23; i < ego_dim; i++) ego_state_indices.push_back(i);
-        goal_indices = {17, 18, 21, 22};
-        next_goal_indices = {19, 20, 21, 22};
+        constexpr int goal = EGO_GOAL_START;
+        for (int i = 10; i < goal; i++) ego_state_indices.push_back(i);
+        for (int i = EGO_LANE_START; i < ego_dim; i++) ego_state_indices.push_back(i);
+        goal_indices = {goal, goal + 1, goal + 4, goal + 5};
+        next_goal_indices = {goal + 2, goal + 3, goal + 4, goal + 5};
         reward_pref_indices = {0, 1, 3, 4, 5, 6, 7, 8, 9, 2};
 
         map_proj = register_module(

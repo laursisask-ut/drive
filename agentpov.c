@@ -17,7 +17,7 @@
 #include <lz4.h>
 #include "pufferlib/ocean/drive/observation.h"
 
-#define DISPLAY_REWARD_COMPONENT_COUNT 12
+#define DISPLAY_REWARD_COMPONENT_COUNT 13
 #define DISPLAY_ACTION_COMPONENT_COUNT 2
 #define ROAD_LANE 4
 #define MAX_SPEED_MPS 27.7f
@@ -35,6 +35,7 @@ static const char *DISPLAY_REWARD_LABELS[DISPLAY_REWARD_COMPONENT_COUNT] = {
     "ADE",
     "Speed limit",
     "Priority violation",
+    "Reverse",
 };
 
 static const float DISPLAY_ACCELERATION_VALUES[7] = {
@@ -194,7 +195,8 @@ int main(int argc, char *argv[]) {
     const int other_agent_count = 63;
     const int road_segment_count = 200;
     const int ego_dim = max_obs - other_agent_count * 7 - road_segment_count * 7;
-    const int has_goal_speed = ego_dim == drive_ego_features(0) || ego_dim == drive_ego_features(1);
+    const int has_reverse_flag = ego_dim == drive_ego_features(0) || ego_dim == drive_ego_features(1);
+    const int has_goal_speed = has_reverse_flag || ego_dim == 101 || ego_dim == 104;
     if (!has_goal_speed && ego_dim != 100 && ego_dim != 103) {
         fprintf(stderr, "unsupported replay layout: ego_dim=%d\n", ego_dim);
         fclose(file);
@@ -268,7 +270,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (reward_component_count != DISPLAY_REWARD_COMPONENT_COUNT) {
+    if (reward_component_count != 12 && reward_component_count != DISPLAY_REWARD_COMPONENT_COUNT) {
         fprintf(stderr, "unexpected reward_component_count=%d\n", reward_component_count);
         fclose(file);
         free(obs_buf);
@@ -481,12 +483,13 @@ int main(int argc, char *argv[]) {
         float current_speed_kmh = speed_kmh(obs[t][10]);
         float steering_angle_degrees = obs[t][11] * 0.667f * 180.0f / PI;
         float max_speed_kmh = speed_kmh(obs[t][12]);
-        float width = obs[t][13] * 15.0f;
-        float length = obs[t][14] * 30.0f;
-        float goal_radius = obs[t][15] * 3.0f;
+        const float* dimensions = &obs[t][13 + has_reverse_flag];
+        float width = dimensions[0] * 15.0f;
+        float length = dimensions[1] * 30.0f;
+        float goal_radius = dimensions[2] * 3.0f;
         // Older replays have a fixed 1 m/s limit and omit the speed field.
-        float goal_speed = has_goal_speed ? obs[t][16] * MAX_GOAL_SPEED : 1.0f;
-        const float* goals = &obs[t][has_goal_speed ? 17 : 16];
+        float goal_speed = has_goal_speed ? dimensions[3] * MAX_GOAL_SPEED : 1.0f;
+        const float* goals = dimensions + 3 + has_goal_speed;
         float goal_x = goals[0] / 0.005f;
         float goal_y = goals[1] / 0.005f;
         float next_goal_x = goals[2] / 0.005f;
@@ -541,7 +544,7 @@ int main(int argc, char *argv[]) {
 
         // History XY pairs are newest first, in the current ego frame.
         // A thicker stroke stays distinct when it follows the centerline exactly.
-        const float* history = &obs[t][has_goal_speed ? EGO_HISTORY_START : 25];
+        const float* history = goals + 9;
         Vector2 previous = {0.0f, 0.0f};
         for (int k = 0; k < 10; k++) {
             Vector2 position = {
@@ -622,6 +625,8 @@ int main(int argc, char *argv[]) {
 
         DrawText(TextFormat("Road points: %d", valid_road_points), 10, 217, 18, WHITE);
         DrawText(TextFormat("Goal speed limit: %.2f m/s", goal_speed), 10, 240, 18, WHITE);
+        if (has_reverse_flag)
+            DrawText(obs[t][EGO_REVERSE_ENABLED_IDX] ? "Reverse enabled" : "Reverse disabled", 10, 263, 18, WHITE);
 
         const int table_x = 420;
         const int table_y = 8;

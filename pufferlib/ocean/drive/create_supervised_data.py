@@ -7,7 +7,9 @@ import random
 from multiprocessing import Pool
 
 import numpy as np
-from pufferlib.ocean.drive.observation import HISTORY_START, MAX_GOAL_SPEED, ego_features
+from pufferlib.ocean.drive.observation import (
+    GOAL_SPEED_IDX, GOAL_START, HISTORY_START, LANE_START, MAX_GOAL_SPEED, REVERSE_ENABLED_IDX, ego_features,
+)
 from pufferlib.ocean.drive.road_types import STOP_SIGN, RIGHT_HAND_STOP_LINE, stop_line_fallback_type
 
 from lanelet2.io import Origin, load
@@ -134,7 +136,11 @@ def process_scenario(filepath):
         goal_speed = random.uniform(0.0, MAX_GOAL_SPEED)
     if not 0.0 <= goal_speed <= MAX_GOAL_SPEED:
         raise ValueError(f"{filepath}: goal_speed must be in [0, {MAX_GOAL_SPEED}] m/s")
-    inputs[:, 16] = goal_speed / MAX_GOAL_SPEED
+    inputs[:, GOAL_SPEED_IDX] = goal_speed / MAX_GOAL_SPEED
+    reverse_enabled = scenario["ego"].get("reverse_enabled", False)
+    if reverse_enabled not in (0, 1):
+        raise ValueError(f"{filepath}: reverse_enabled must be 0 or 1")
+    inputs[:, REVERSE_ENABLED_IDX] = reverse_enabled
     expert_actions = np.zeros((steps, 2), dtype=np.int32)
     expert_actions[:, 0] = ACCELERATION_VALUES.index(0.0)
     expert_actions[:, 1] = STEERING_VALUES.index(0.0)
@@ -242,19 +248,20 @@ def process_scenario(filepath):
         data[10] = speed / 27.7
         data[11] = steering_angles[t] / 0.667
         data[12] = 50 / 3.6 / 27.7
-        data[13] = scenario["ego"]["width"] / 15.0
-        data[14] = scenario["ego"]["length"] / 30.0
-        data[15] = 1.0  # Goal radius / 3 m
-        data[17:19] = rel_goal_x * 0.005, rel_goal_y * 0.005
-        data[19:21] = rel_next_goal_x * 0.005, rel_next_goal_y * 0.005
+        data[14] = scenario["ego"]["width"] / 15.0
+        data[15] = scenario["ego"]["length"] / 30.0
+        data[16] = 1.0  # Goal radius / 3 m
+        goals = data[GOAL_START:LANE_START]
+        goals[:2] = rel_goal_x * 0.005, rel_goal_y * 0.005
+        goals[2:4] = rel_next_goal_x * 0.005, rel_next_goal_y * 0.005
         remaining = scenario["ego"].get("remaining_goals", 3)
         if isinstance(remaining, list):
             remaining = remaining[t]
-        data[21] = remaining >= 2
-        data[22] = remaining >= 1
-        data[23] = lane_heading_angle_diff
-        data[24] = lateral_offset / 4.0
-        data[25] = (speed_limit_kph if speed_limit_kph > 0 else 50.0) / 3.6 / 27.7
+        goals[4] = remaining >= 2
+        goals[5] = remaining >= 1
+        data[LANE_START] = lane_heading_angle_diff
+        data[LANE_START + 1] = lateral_offset / 4.0
+        data[LANE_START + 2] = (speed_limit_kph if speed_limit_kph > 0 else 50.0) / 3.6 / 27.7
         write_history(data, t, **trajectory, policy_actions=policy_actions)
 
         assert len(scenario["others"]) <= 63
@@ -378,8 +385,9 @@ def process_scenario(filepath):
             f.write(compressed)
 
             # Reward data, not relevant here so set to all zeros
-            reward_compressed = lz4.block.compress(bytes([0]) * 4 * 8 * sample_count, store_size=False)
-            f.write(struct.pack("ii", 8, len(reward_compressed)))
+            reward_count = 13  # REPLAY_REWARD_COMPONENT_COUNT in drive.h
+            reward_compressed = lz4.block.compress(bytes(4 * reward_count * sample_count), store_size=False)
+            f.write(struct.pack("ii", reward_count, len(reward_compressed)))
             f.write(reward_compressed)
 
             # Actions

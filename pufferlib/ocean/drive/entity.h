@@ -124,6 +124,8 @@ struct Entity {
 
     unsigned char random_goal_stops_enabled;
     unsigned char intermediate_stop; // Current goal requires a stop, but the route continues.
+    unsigned char reverse_enabled;
+    unsigned char reverse_steps; // Stopped -5 commands, held at the threshold while reversing.
 };
 
 static inline void free_entity_channels(Entity* entity) {

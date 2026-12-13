@@ -13,7 +13,9 @@ import wandb
 
 
 from pufferlib.ocean.torch import Wayformer
-from pufferlib.ocean.drive.observation import HISTORY_START, MAX_GOAL_SPEED, ego_features
+from pufferlib.ocean.drive.observation import (
+    GOAL_SPEED_IDX, HISTORY_START, MAX_GOAL_SPEED, REVERSE_ENABLED_IDX, ego_features,
+)
 
 class PregeneratedDataset(Dataset):
     def __init__(self, archive_path):
@@ -60,12 +62,13 @@ def main():
 
     # Zero-input weights stay zero during training, so deployment ignores these
     # features too. Preferences enter through both a token and FiLM conditioning.
-    history_columns = [
+    # Reverse permission can learn a weight if a scenario explicitly enables it.
+    zero_columns = [
         i for i, obs_index in enumerate(model.encoder.ego_state_indices)
-        if HISTORY_START <= obs_index < model.encoder.ego_dim
+        if obs_index == REVERSE_ENABLED_IDX or HISTORY_START <= obs_index < model.encoder.ego_dim
     ]
     with torch.no_grad():
-        model.encoder.ego_state_proj[0].weight[:, history_columns] = 0
+        model.encoder.ego_state_proj[0].weight[:, zero_columns] = 0
         model.encoder.reward_pref_proj[0].weight.zero_()
         model.encoder.reward_film[0].weight.zero_()
 
@@ -85,7 +88,7 @@ def main():
     dataset = PregeneratedDataset("supervised_data.npz")
     train_dataset, val_dataset = random_split(dataset, [0.9, 0.1])
     # Match the 1 m/s arrival limit used by the simulator on evaluation maps.
-    dataset.inputs[val_dataset.indices, :, 16] = 1.0 / MAX_GOAL_SPEED
+    dataset.inputs[val_dataset.indices, :, GOAL_SPEED_IDX] = 1.0 / MAX_GOAL_SPEED
 
     train_loader = DataLoader(FlattenedDataset(train_dataset), batch_size=batch_size, shuffle=True, drop_last=True)
     val_loader = DataLoader(FlattenedDataset(val_dataset), batch_size=batch_size)

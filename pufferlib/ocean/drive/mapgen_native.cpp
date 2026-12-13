@@ -135,7 +135,7 @@ public:
     }
 };
 
-using Profile = std::tuple<double, double, Dimensions>;
+using Profile = std::tuple<double, double, Dimensions, double>;
 using Profiles = std::pair<std::vector<Profile>, std::vector<double>>;
 using SizeRanges = std::array<Point, 3>;
 
@@ -250,15 +250,13 @@ static void sample_goals(std::vector<Point>& goals, const Geometry& g, Random& r
     }
 }
 
-static std::vector<double> place_drivers(Entity* data, const Geometry& g, Occupancy& occupied, Random& rng,
-                                         const Profiles& profiles, const std::vector<int>& queue,
-                                         int count, int goal_count) {
+static std::vector<int> place_drivers(Entity* data, const Geometry& g, Occupancy& occupied, Random& rng,
+                                      const Profiles& profiles, const std::vector<int>& queue,
+                                      int count, int goal_count) {
     auto selected = choose_profiles(rng, profiles, count);
     std::vector<Dimensions> sizes;
-    std::vector<double> speeds;
     for (int i : selected) {
         sizes.push_back(vary(rng, std::get<2>(profiles.first[i]), 0.1));
-        speeds.push_back(std::get<1>(profiles.first[i]));
     }
     int i = 0;
     std::vector<Point> goals;
@@ -268,7 +266,7 @@ static std::vector<double> place_drivers(Entity* data, const Geometry& g, Occupa
         bool parked = rng.unit() < 0.05;
         auto pose = driving_pose(g, occupied, rng, spawn.pose, sizes[i], parked);
         if (!pose) continue;
-        double limit = std::min(g.lanes[spawn.lane].speed, speeds[i]/3.6);
+        double limit = std::min(g.lanes[spawn.lane].speed, std::get<1>(profiles.first[selected[i]])/3.6);
         double speed = parked ? 0 : limit*rng.uniform(0.2, 1.0);
         sample_goals(goals, g, rng, spawn, limit, goal_count);
         double dx = pose->x - goals[0][0], dy = pose->y - goals[0][1];
@@ -291,7 +289,7 @@ static std::vector<double> place_drivers(Entity* data, const Geometry& g, Occupa
     }
     if (i != count) throw std::runtime_error("Ran out of spawn positions after placing " + std::to_string(i)
                                              + " of " + std::to_string(count) + " vehicles");
-    return speeds;
+    return selected;
 }
 
 static void place_parked(Entity* data, const Geometry& g, Occupancy& occupied, Random& rng,
@@ -491,14 +489,18 @@ static py::tuple generate(const Geometry& g, py::tuple roads, py::object rng_mod
     Random rng(rng_module);
     auto spawn_queue = rng.permutation(int(g.spawns.size()));
     auto parking_queue = rng.permutation(parked ? int(g.parking.size()) : 0);
-    auto speeds = place_drivers(actors.data, g, occupied, rng, moving_profiles, spawn_queue, drivers, goals);
+    auto selected = place_drivers(actors.data, g, occupied, rng, moving_profiles, spawn_queue, drivers, goals);
     place_parked(actors.data + drivers, g, occupied, rng, parked_profiles, parking_queue, parked);
     int waiting = std::min(g.rules.waiting_pedestrians, pedestrians - scooters);
     Entity* walkers = actors.data + drivers + parked;
     place_waiting_pedestrians(walkers, g, occupied, rng, waiting, pedestrian_sizes[0]);
     place_pedestrians(walkers + waiting, g, occupied, rng, pool, pedestrians - waiting, scooters, pedestrian_sizes);
     place_obstacles(actors.data + drivers + parked + pedestrians, g, occupied, rng, obstacles);
-    for (int i = 0; i < drivers; ++i) sample_parameters(actors.data[i], speeds[i], rng);
+    for (int i = 0; i < drivers; ++i)
+        sample_parameters(actors.data[i], std::get<1>(moving_profiles.first[selected[i]]), rng);
+    // Draw last so a given seed preserves the map's placements and vehicle parameters.
+    for (int i = 0; i < drivers; ++i)
+        actors.data[i].reverse_enabled = rng.unit() < std::get<3>(moving_profiles.first[selected[i]]);
     auto result = py::make_tuple(total, roads[0], reinterpret_cast<uintptr_t>(actors.data), roads[1], roads[2]);
     actors.data = nullptr;  // Caller now owns the actor allocation and every channel.
     return result;

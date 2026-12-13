@@ -40,6 +40,7 @@
 #define MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG 0x400
 #define MAP_LANE_LEFT_TURN_FLAG 0x1000
 #define MAP_RANDOM_GOAL_STOPS_FLAG 0x2000
+#define MAP_REVERSE_ENABLED_FLAG 0x4000
 
 #define TRAFFIC_LIGHT_OFF 0
 #define TRAFFIC_LIGHT_RED 1
@@ -55,6 +56,9 @@
 
 // Actions
 #define NOOP 0
+#define REVERSE_ENGAGE_STEPS 3
+#define MAX_REVERSE_SPEED (5.0f / 3.6f)
+#define REVERSE_REWARD (-0.002f)
 
 // Dynamics Models
 #define CLASSIC 0
@@ -112,7 +116,7 @@
 #define REPLAY_ACTION_COMPONENT_COUNT 2
 #define REPLAY_ACTION_ACCELERATION_IDX 0
 #define REPLAY_ACTION_STEERING_IDX 1
-#define REPLAY_REWARD_COMPONENT_COUNT 12
+#define REPLAY_REWARD_COMPONENT_COUNT 13
 
 #define REWARD_COMPONENT_GOAL 0
 #define REWARD_COMPONENT_LANE_CENTER 1
@@ -126,6 +130,7 @@
 #define REWARD_COMPONENT_ADE 9
 #define REWARD_COMPONENT_SPEED_LIMIT 10
 #define REWARD_COMPONENT_PRIORITY_VIOLATION 11
+#define REWARD_COMPONENT_REVERSE 12
 
 #define COLLISION_COUNT_BINS 101
 #define COLLISION_COUNT_BUCKETS 5151
@@ -182,6 +187,7 @@ struct Log {
     float priority_violation_reward;
     float priority_violation_count;
     float velocity_reward;
+    float reverse_reward;
     float ade_reward;
     float speed_limit_reward;
     float episode_length;
@@ -734,6 +740,7 @@ void add_log(Drive* env) {
         env->log.priority_violation_reward += env->logs[i].priority_violation_reward;
         env->log.priority_violation_count += env->logs[i].priority_violation_count;
         env->log.velocity_reward += env->logs[i].velocity_reward;
+        env->log.reverse_reward += env->logs[i].reverse_reward;
         env->log.ade_reward += env->logs[i].ade_reward;
         env->log.speed_limit_reward += env->logs[i].speed_limit_reward;
         // Log composition counts per agent so vec_log averaging recovers the per-env value
@@ -775,6 +782,9 @@ static inline void accumulate_reward_component(Log* log, int component, float re
         break;
     case REWARD_COMPONENT_VELOCITY:
         log->velocity_reward += reward;
+        break;
+    case REWARD_COMPONENT_REVERSE:
+        log->reverse_reward += reward;
         break;
     case REWARD_COMPONENT_ADE:
         log->ade_reward += reward;
@@ -1061,6 +1071,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
         fread(&e->type, sizeof(int), 1, file);
         e->observation_errors_enabled = (e->type & MAP_OBSERVATION_ERRORS_FLAG) != 0;
         e->random_goal_stops_enabled = (e->type & MAP_RANDOM_GOAL_STOPS_FLAG) != 0;
+        e->reverse_enabled = (e->type & MAP_REVERSE_ENABLED_FLAG) != 0;
         int is_v2 = (e->type & 256) != 0;
         int has_light_sequence = (e->type & MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG) != 0;
         int turns_left = (e->type & MAP_LANE_LEFT_TURN_FLAG) != 0;
@@ -1197,6 +1208,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
 }
 
 static void clear_action_queue(const Drive* env, Entity* agent) {
+    agent->reverse_steps = 0;
     float longitudinal = 0.0f, lateral = 0.0f;
     if (env->action_type != 1) {
         longitudinal = env->dynamics_model == CLASSIC ? 3.0f : 2.0f;
@@ -1236,13 +1248,22 @@ static inline int drive_observation_size(const Drive* env) {
         + MAX_ROAD_SEGMENT_OBSERVATIONS * 7;
 }
 
+static inline bool moving_backwards(const Entity* agent) {
+    return agent->vx * agent->heading_x + agent->vy * agent->heading_y < 0.0f;
+}
+
+static inline float signed_speed(const Entity* agent) {
+    float speed = hypotf(agent->vx, agent->vy);
+    return moving_backwards(agent) ? -speed : speed;
+}
+
 static void record_ego_history(Entity* agent, float longitudinal, float lateral) {
     float* sample = agent->ego_history[agent->ego_history_head];
     sample[0] = agent->x;
     sample[1] = agent->y;
     sample[2] = agent->heading_x;
     sample[3] = agent->heading_y;
-    sample[4] = hypotf(agent->vx, agent->vy);
+    sample[4] = signed_speed(agent);
     sample[5] = longitudinal;
     sample[6] = lateral;
     agent->ego_history_head = (agent->ego_history_head + 1) % EGO_HISTORY_CAPACITY;
@@ -2503,10 +2524,10 @@ static void compute_road_metrics(Drive* env, int agent_idx) {
                 agent->x = agent->prev_x + road_normal_x * 0.2f;
                 agent->y = agent->prev_y + road_normal_y * 0.2f;
 
+                float speed = signed_speed(agent);
                 agent->heading_x = road_x;
                 agent->heading_y = road_y;
                 agent->heading = normalize_heading(atan2f(road_y, road_x));
-                float speed = sqrtf(agent->vx * agent->vx + agent->vy * agent->vy);
                 agent->vx = speed * agent->heading_x;
                 agent->vy = speed * agent->heading_y;
             }
@@ -3298,6 +3319,12 @@ static inline float adaptive_steering_target(const Entity* agent, float command,
     return command * (SSC_GEAR_RATIO * gain) * inverse_ratio;
 }
 
+static inline bool can_reverse(const Drive* env, const Entity* agent) {
+    // Only classic discrete controls have the -5 command.
+    return agent->reverse_enabled && agent->type == VEHICLE &&
+        env->dynamics_model == CLASSIC && env->action_type != 1;
+}
+
 void move_dynamics(Drive* env, int action_idx, int agent_idx){
     Entity* agent = &env->entities[agent_idx];
     float action[2];
@@ -3366,8 +3393,18 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             acceleration = ACCELERATION_VALUES[acceleration_index];
             steering = STEERING_VALUES[steering_index];
         }
-        if (agent->acceleration_gain != 0.0f) acceleration *= agent->acceleration_gain;
         float speed_squared = agent->vx * agent->vx + agent->vy * agent->vy;
+        // Count applied commands before gain and friction. Braking to a stop
+        // does not count as a command issued at rest.
+        if (!can_reverse(env, agent)) {
+            agent->reverse_steps = 0;
+        } else if (agent->reverse_steps < REVERSE_ENGAGE_STEPS) {
+            bool hold = speed_squared == 0.0f && acceleration == ACCELERATION_VALUES[0];
+            agent->reverse_steps = hold ? agent->reverse_steps + 1 : 0;
+        }
+        bool reversing = agent->reverse_steps == REVERSE_ENGAGE_STEPS;
+        if (reversing && acceleration < 0.0f) acceleration = -1.0f;
+        else if (agent->acceleration_gain != 0.0f) acceleration *= agent->acceleration_gain;
         steering = adaptive_steering_target(agent, steering, speed_squared);
 
         float max_steering_rate;
@@ -3395,9 +3432,18 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         if (acceleration < -max_acceleration) acceleration = -max_acceleration;
 
         float speed = sqrtf(speed_squared);
-        float new_speed = speed + acceleration * env->dt;
-        new_speed = clipSpeed(new_speed, agent);
-        env->logs[action_idx].avg_distance_driven_per_agent += new_speed * env->dt;
+        float new_speed = (reversing ? -speed : speed) + acceleration * env->dt;
+        if (reversing) {
+            new_speed = fmaxf(new_speed, -MAX_REVERSE_SPEED);
+            // Stop before switching direction, including roundoff from braking.
+            if (new_speed >= -1e-6f) {
+                new_speed = 0.0f;
+                agent->reverse_steps = 0;
+            }
+        } else {
+            new_speed = clipSpeed(new_speed, agent);
+        }
+        env->logs[action_idx].avg_distance_driven_per_agent += fabsf(new_speed) * env->dt;
 
         // Compute yaw rate
         float beta = tanh(.5*tanf(steering));
@@ -3432,7 +3478,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         agent->vy = new_vy;
         agent->steering_angle = steering;
 
-        float longitudinal_multiplier = comfort_penalty_multiplier(acceleration);
+        float longitudinal_multiplier = reversing ? 0.0f : comfort_penalty_multiplier(acceleration);
         float lateral_multiplier = comfort_penalty_multiplier(fabsf(a_lat));
         int comfort_violations = changed_actions + (longitudinal_multiplier > 0.0f) + (lateral_multiplier > 0.0f);
         if (comfort_violations > 0) {
@@ -3484,17 +3530,9 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             a_lat_new = clip(a_lat_new, -4.0f, 4.0f);
         }
 
-        // Calculate new velocity
-        float v_dot_heading = agent->vx * agent->heading_x + agent->vy * agent->heading_y;
-        float signed_v = copysignf(sqrtf(agent->vx*agent->vx + agent->vy*agent->vy), v_dot_heading);
-        float v_new = signed_v + 0.5f * (a_long_new + agent->a_long) * env->dt;
-
-        // Make it easy to stop with 0 vel
-        if (signed_v * v_new < 0) {
-            v_new = 0.0f;
-        } else {
-            v_new = clip(v_new, -2.0f, 20.0f);
-        }
+        // Jerk actions have no -5 acceleration command to engage reverse.
+        float speed = sqrtf(agent->vx*agent->vx + agent->vy*agent->vy);
+        float v_new = clip(speed + 0.5f * (a_long_new + agent->a_long) * env->dt, 0.0f, 20.0f);
 
         // Calculate new steering angle
         float signed_curvature = a_lat_new / fmaxf(v_new * v_new, 1e-5f);
@@ -3508,7 +3546,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         a_lat_new = v_new * v_new * signed_curvature;
 
         // Calculate resulting movement using bicycle dynamics
-        float d = 0.5f * (v_new + signed_v) * env->dt;
+        float d = 0.5f * (v_new + speed) * env->dt;
         float theta = d * signed_curvature;
         float dx_local, dy_local;
 
@@ -3572,13 +3610,17 @@ static void prepare_observed_actors(const Drive* env, ActorObservationGrid* grid
         RAISE_MEMORY_ERROR();
     for (int i = 0; i < env->num_objects; i++) {
         const Entity* e = &env->entities[i];
+        float speed = sqrtf(e->vx * e->vx + e->vy * e->vy);
+        // Partners see the direction of travel. Keep the body pose for ego,
+        // steering and collision geometry, even when backing through a turn.
+        bool backwards = e->type == VEHICLE && speed > 0.0f && moving_backwards(e);
         grid->actors[i] = (ObservedActor){e->x,
                                           e->y,
-                                          e->heading_x,
-                                          e->heading_y,
+                                          backwards ? e->vx / speed : e->heading_x,
+                                          backwards ? e->vy / speed : e->heading_y,
                                           e->width,
                                           e->length,
-                                          sqrtf(e->vx * e->vx + e->vy * e->vy),
+                                          speed,
                                           e->type == VEHICLE ? trajectory_norm(e->vx, e->vy) : 0.0f,
                                           e->type};
     }
@@ -3904,18 +3946,20 @@ static void write_ego_observation(const Drive* env, const Entity* e, float* obs)
     obs[7] = e->lane_align_reward_coefficient;
     obs[8] = e->speed_limit_coefficient;
     obs[9] = e->lane_center_bias;
-    // Current speed, steering angle, vehicle maximum speed, and dimensions.
-    obs[10] = hypotf(e->vx, e->vy) / MAX_SPEED;
+    // Current speed, steering angle, maximum speed, reverse permission and dimensions.
+    obs[10] = signed_speed(e) / MAX_SPEED;
     obs[11] = e->steering_angle / 0.667f;
     obs[12] = e->max_speed == 0.0f ? 1.0f : fminf(e->max_speed / MAX_SPEED, 1.0f);
-    obs[13] = e->width / MAX_VEH_WIDTH;
-    obs[14] = e->length / MAX_VEH_LEN;
+    obs[EGO_REVERSE_ENABLED_IDX] = can_reverse(env, e);
+    obs[14] = e->width / MAX_VEH_WIDTH;
+    obs[15] = e->length / MAX_VEH_LEN;
     // Goal radius, arrival speed limit, geometry and remaining-goal flags.
-    obs[15] = e->goal_radius / 3.0f;
-    obs[16] = e->goal_speed / MAX_GOAL_SPEED;
+    obs[16] = e->goal_radius / 3.0f;
+    obs[EGO_GOAL_SPEED_IDX] = e->goal_speed / MAX_GOAL_SPEED;
+    float* goals = obs + EGO_GOAL_START;
     float dx = e->goal_position_x - e->x, dy = e->goal_position_y - e->y;
-    obs[17] = (dx * c + dy * s) * 0.005f;
-    obs[18] = (-dx * s + dy * c) * 0.005f;
+    goals[0] = (dx * c + dy * s) * 0.005f;
+    goals[1] = (-dx * s + dy * c) * 0.005f;
     // A stop looks like the route end until the vehicle completes it.
     int remaining = e->reached_final_goal ? 0 : e->multi_goal_count > 0
         ? e->multi_goal_count - e->multi_goal_idx : 1;
@@ -3925,15 +3969,15 @@ static void write_ego_observation(const Drive* env, const Entity* e, float* obs)
         dx = e->multi_goal_position_x[next] - e->x;
         dy = e->multi_goal_position_y[next] - e->y;
     }
-    obs[19] = (dx * c + dy * s) * 0.005f;
-    obs[20] = (-dx * s + dy * c) * 0.005f;
-    obs[21] = show_next;
-    obs[22] = remaining >= 1;
+    goals[2] = (dx * c + dy * s) * 0.005f;
+    goals[3] = (-dx * s + dy * c) * 0.005f;
+    goals[4] = show_next;
+    goals[5] = remaining >= 1;
     // Current lane-relative pose.
-    obs[23] = e->lane_heading_angle_diff;
-    obs[24] = e->metrics_array[LANE_LATERAL_OFFSET_IDX] > -100.0f
+    obs[EGO_LANE_START] = e->lane_heading_angle_diff;
+    obs[EGO_LANE_START + 1] = e->metrics_array[LANE_LATERAL_OFFSET_IDX] > -100.0f
         ? e->metrics_array[LANE_LATERAL_OFFSET_IDX] / 4.0f : 0.0f;
-    obs[25] = (e->current_lane_idx >= 0 && e->current_lane_idx < env->num_roads
+    obs[EGO_LANE_START + 2] = (e->current_lane_idx >= 0 && e->current_lane_idx < env->num_roads
         ? road_speed_limit(&env->static_road_entities[e->current_lane_idx]) : DEFAULT_SPEED_LIMIT) / MAX_SPEED;
     // Ten past poses (XY and heading cos/sin), speeds and selected commands.
     float* history = obs + EGO_HISTORY_START;
@@ -4557,7 +4601,6 @@ void c_step(Drive* env){
     if (env->timestep > env->scenario_length + 1 && env->play_exactly_once) return;
 
     if (env->timestep == env->scenario_length) {
-        add_log(env);
         memset(env->truncations, 1, env->active_agent_count * sizeof(unsigned char));
     }
 
@@ -4670,6 +4713,11 @@ void c_step(Drive* env){
 
         env->logs[i].lane_alignment_rate += lane_aligned;
 
+        if (e->reverse_steps == REVERSE_ENGAGE_STEPS) {
+            env->rewards[i] += REVERSE_REWARD;
+            record_reward_component(env, i, REWARD_COMPONENT_REVERSE, REVERSE_REWARD);
+        }
+
         if (lateral_offset > -100.0f && lane_heading_angle_diff < M_PI/3.0f) {
             float lane_center_reward = e->lane_center_reward_coefficient * (-fabsf(e->lane_center_bias - lateral_offset) + 0.05f / expf(fabsf(lateral_offset - e->lane_center_bias) - 0.5f));
             if (lane_center_reward > 0.0f) lane_center_reward *= lane_reward_speed_factor;
@@ -4750,8 +4798,10 @@ void c_step(Drive* env){
     apply_safety_penalties(env, &actor_grid);
     free_actor_observation_grid(&actor_grid);
 
-    if (env->timestep == env->scenario_length && env->export_replay_enabled && env->export_log.traj_x)
-        saveReplayToFile(env);
+    if (env->timestep == env->scenario_length) {
+        add_log(env);
+        if (env->export_replay_enabled && env->export_log.traj_x) saveReplayToFile(env);
+    }
 }
 
 const Color STONE_GRAY = (Color){80, 80, 80, 255};
@@ -4995,8 +5045,8 @@ void draw_agent_obs(Drive* env, int agent_index, int mode, int obs_only, int las
     float px = env->entities[active_idx].x;
     float py = env->entities[active_idx].y;
     // draw goal
-    float goal_x = agent_obs[17] * 200;
-    float goal_y = agent_obs[18] * 200;
+    float goal_x = agent_obs[EGO_GOAL_START] * 200;
+    float goal_y = agent_obs[EGO_GOAL_START + 1] * 200;
     if(mode == 0 ){
         DrawSphere((Vector3){goal_x, goal_y, 1}, 0.5f, LIGHTGREEN);
         DrawCircle3D((Vector3){goal_x, goal_y, 0.1f}, env->goal_radius, (Vector3){0, 0, 1}, 90.0f, Fade(LIGHTGREEN, 0.3f));

@@ -529,6 +529,7 @@ static int my_log(
     assign_to_dict(dict, "priority_violation_reward", log->priority_violation_reward);
     assign_to_dict(dict, "priority_violation_count", log->priority_violation_count);
     assign_to_dict(dict, "velocity_reward", log->velocity_reward);
+    assign_to_dict(dict, "reverse_reward", log->reverse_reward);
     assign_to_dict(dict, "ade_reward", log->ade_reward);
     assign_to_dict(dict, "speed_limit_reward", log->speed_limit_reward);
     assign_to_dict(dict, "dnf_rate", log->dnf_rate);
