@@ -125,6 +125,9 @@ class Entity(Structure):
         ("hide_other_vehicles_fraction", c_float),
         ("friction_coefficient", c_float),
         ("steering_gain", c_float),
+        ("agr_coef_a", c_float),
+        ("agr_coef_b", c_float),
+        ("agr_coef_c", c_float),
         ("acceleration_gain", c_float),
         # Jerk dynamics
         ("a_long", c_float),

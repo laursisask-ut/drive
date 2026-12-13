@@ -3293,6 +3293,19 @@ static inline int record_action_class_change(const Drive* env, float previous, f
     return penalized;
 }
 
+static inline float adaptive_steering_target(const Entity* agent, float command, float speed_squared) {
+    // Binary maps leave the per-car parameters at zero.
+    float gain = agent->steering_gain != 0.0f ? agent->steering_gain : 1.0f;
+    float a = agent->agr_coef_a > 0.0f ? agent->agr_coef_a : AGR_COEF_A;
+    float b = agent->agr_coef_b > 0.0f ? agent->agr_coef_b : AGR_COEF_B;
+    float c = agent->agr_coef_c > 0.0f ? agent->agr_coef_c : AGR_COEF_C;
+
+    // Use the magnitude of SSC's steering wheel angle for symmetric left/right response.
+    // With wheel = tire * ratio, ratio = a + b*v² - c*|wheel| gives the inverse below.
+    float inverse_ratio = (1.0f + c * fabsf(agent->steering_angle)) / (a + b * speed_squared);
+    return command * (SSC_GEAR_RATIO * gain) * inverse_ratio;
+}
+
 void move_dynamics(Drive* env, int action_idx, int agent_idx){
     Entity* agent = &env->entities[agent_idx];
     float action[2];
@@ -3353,7 +3366,8 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             steering = STEERING_VALUES[steering_index];
         }
         if (agent->acceleration_gain != 0.0f) acceleration *= agent->acceleration_gain;
-        if (agent->steering_gain != 0.0f) steering *= agent->steering_gain;
+        float speed_squared = agent->vx * agent->vx + agent->vy * agent->vy;
+        steering = adaptive_steering_target(agent, steering, speed_squared);
 
         float max_steering_rate;
         if (agent->low_steering_rate && agent->high_steering_rate) {
@@ -3371,8 +3385,6 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         float x = agent->x;
         float y = agent->y;
         float heading = agent->heading;
-        float vx = agent->vx;
-        float vy = agent->vy;
 
         float friction_coefficient = agent->friction_coefficient;
         if (agent->friction_coefficient == 0.0f) friction_coefficient = 1.0f;
@@ -3381,7 +3393,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         if (acceleration > max_acceleration) acceleration = max_acceleration;
         if (acceleration < -max_acceleration) acceleration = -max_acceleration;
 
-        float speed = sqrtf(vx*vx + vy*vy);
+        float speed = sqrtf(speed_squared);
         float new_speed = speed + acceleration * env->dt;
         new_speed = clipSpeed(new_speed, agent);
         env->logs[action_idx].avg_distance_driven_per_agent += new_speed * env->dt;
