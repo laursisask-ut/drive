@@ -1246,8 +1246,6 @@ static void record_ego_history(Entity* agent, float longitudinal, float lateral)
 
 static void reset_ego_history(Entity* agent) {
     agent->ego_history_head = 0;
-    agent->last_acceleration_class_change_step = 0;
-    agent->last_steering_class_change_step = 0;
     // Clamp unavailable history to the initial state, with neutral controls.
     record_ego_history(agent, 0.0f, 0.0f);
     for (int i = 1; i < EGO_HISTORY_CAPACITY; i++)
@@ -3284,15 +3282,6 @@ static inline int action_class(float command) {
     return (command > 0.0f) - (command < 0.0f);
 }
 
-static inline int record_action_class_change(const Drive* env, float previous, float selected, int* last_change_step) {
-    if (action_class(previous) == action_class(selected)) return 0;
-
-    // Step zero denotes the stable, neutral history before the first command.
-    int penalized = *last_change_step != 0 && (env->timestep - *last_change_step) * env->dt < 1.0f;
-    *last_change_step = env->timestep;
-    return penalized;
-}
-
 static inline float adaptive_steering_target(const Entity* agent, float command, float speed_squared) {
     // Binary maps leave the per-car parameters at zero.
     float gain = agent->steering_gain != 0.0f ? agent->steering_gain : 1.0f;
@@ -3326,22 +3315,31 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
     // Preserve the selected command before delay, gains, or actuator limits.
     // Continuous actions already use these normalized units.
     float longitudinal = action[0], lateral = action[1];
-    int switch_violations = 0;
-    if (env->action_type != 1) {
-        if (env->dynamics_model == CLASSIC) {
-            longitudinal = ACCELERATION_VALUES[(int)action[0]] / 4.0f;
-            lateral = STEERING_VALUES[(int)action[1]] / 0.667f;
-            int previous = (agent->ego_history_head + EGO_HISTORY_CAPACITY - 1) % EGO_HISTORY_CAPACITY;
-            const float* sample = agent->ego_history[previous];
-            switch_violations += record_action_class_change(
-                env, sample[5], longitudinal, &agent->last_acceleration_class_change_step);
-            switch_violations += record_action_class_change(
-                env, sample[6], lateral, &agent->last_steering_class_change_step);
-        } else {
-            longitudinal = JERK_LONG[(int)action[0]];
-            longitudinal /= longitudinal < 0 ? 15.0f : 4.0f;
-            lateral = JERK_LAT[(int)action[1]] / 4.0f;
+    const float acceleration_scale = ACCELERATION_VALUES[CLASSIC_ACCELERATION_ACTION_BINS - 1];
+    const float steering_scale = STEERING_VALUES[CLASSIC_STEERING_ACTION_BINS - 1];
+    int changed_actions = 0;
+    float action_penalty = 0.0f;
+    if (env->dynamics_model == CLASSIC) {
+        int previous = (agent->ego_history_head + EGO_HISTORY_CAPACITY - 1) % EGO_HISTORY_CAPACITY;
+        const float* sample = agent->ego_history[previous];
+        int class_changes = 0;
+        if (env->action_type != 1) {
+            longitudinal = ACCELERATION_VALUES[(int)action[0]] / acceleration_scale;
+            lateral = STEERING_VALUES[(int)action[1]] / steering_scale;
+            class_changes += action_class(sample[5]) != action_class(longitudinal);
+            class_changes += action_class(sample[6]) != action_class(lateral);
         }
+        // Convert history deltas back to m/s² and radians, then divide by the full spans.
+        float delta_acceleration = fabsf(longitudinal - sample[5]) * acceleration_scale;
+        float delta_steering = fabsf(lateral - sample[6]) * steering_scale;
+        changed_actions = (delta_acceleration > 0.0f) + (delta_steering > 0.0f);
+        action_penalty = 0.1f * (class_changes
+            + delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
+            + delta_steering / (steering_scale - STEERING_VALUES[0]));
+    } else if (env->action_type != 1) {
+        longitudinal = JERK_LONG[(int)action[0]];
+        longitudinal /= longitudinal < 0 ? 15.0f : 4.0f;
+        lateral = JERK_LAT[(int)action[1]] / 4.0f;
     }
     agent->prev_x = agent->x;
     agent->prev_y = agent->y;
@@ -3357,8 +3355,8 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             acceleration = action[0];
             steering = action[1];
 
-            acceleration *= ACCELERATION_VALUES[6];
-            steering *= STEERING_VALUES[12];
+            acceleration *= acceleration_scale;
+            steering *= steering_scale;
         } else { // discrete
             int acceleration_index = (int)action[0];
             int steering_index = (int)action[1];
@@ -3433,14 +3431,14 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
 
         float longitudinal_multiplier = comfort_penalty_multiplier(acceleration);
         float lateral_multiplier = comfort_penalty_multiplier(fabsf(a_lat));
-        int comfort_violations = switch_violations + (longitudinal_multiplier > 0.0f) + (lateral_multiplier > 0.0f);
+        int comfort_violations = changed_actions + (longitudinal_multiplier > 0.0f) + (lateral_multiplier > 0.0f);
         if (comfort_violations > 0) {
             int comfort_bin = clipped_scaled_bin(agent->comfort_reward_coefficient, 10000.0f, COEFFICIENT_COUNT_BINS);
             env->comfort_violation_counts[comfort_bin] += comfort_violations;
         }
 
         float comfort_reward = -agent->comfort_reward_coefficient *
-            (longitudinal_multiplier + lateral_multiplier + 0.1f * switch_violations);
+            (longitudinal_multiplier + lateral_multiplier + action_penalty);
         env->rewards[action_idx] += comfort_reward;
         record_reward_component(env, action_idx, REWARD_COMPONENT_COMFORT, comfort_reward);
     } else {
