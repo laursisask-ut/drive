@@ -57,69 +57,72 @@ __global__ void puff_advantage_kernel(float* values, float* rewards,
         importance + offset, advantages + offset, gamma, lambda, rho_clip, c_clip, horizon);
 }
 
-// Same recurrence as puff_advantage_row_cuda, one thread per row, but on a tile of rows staged in
-// shared memory. Rows are 4*horizon bytes apart, so per-thread row walks touch a different cache
-// line for every load; here the block copies its contiguous tile with coalesced accesses instead.
-// The tile is stored step-major (tile[t*TILE_ROWS + row]) so the row threads never share a bank.
-#define PUFF_TILE_ROWS 32
-#define PUFF_TILE_THREADS 128
-#define PUFF_TILE_MAX_HORIZON 64
+// One warp walks 32 trajectories in reverse. Stage just 16 steps at a time so
+// long horizons keep coalesced I/O without increasing shared memory per block.
+constexpr int PUFF_TILE_ROWS = 32;
+constexpr int PUFF_TILE_STEPS = 16;
 
 __global__ void puff_advantage_tile_kernel(const float* values, const float* rewards,
         const float* dones, const float* truncations, const float* importance, float* advantages, float gamma,
         float lambda, float rho_clip, float c_clip, int num_steps, int horizon) {
-    extern __shared__ float tile[];
-    const int plane = PUFF_TILE_ROWS*horizon;
-    float* v = tile;
-    float* r = v + plane;
-    float* d = r + plane;
-    float* tr = d + plane;
-    float* imp = tr + plane;
-    float* adv = imp + plane;
+    // Each half-warp transfers one row. Two padding slots spread the transposed
+    // accesses over all 32 banks, while the recurrence reads one step per warp.
+    constexpr int width = PUFF_TILE_STEPS;
+    constexpr int stride = PUFF_TILE_ROWS + 2;
+    __shared__ float v[width][stride], r[width][stride], d[width][stride],
+                     tr[width][stride], imp[width][stride];
 
-    const int row0 = blockIdx.x*PUFF_TILE_ROWS;
+    const int row0 = blockIdx.x * PUFF_TILE_ROWS;
     const int rows = min(PUFF_TILE_ROWS, num_steps - row0);
-    const int count = rows*horizon;
-    const long long base = (long long)row0*horizon;
-    for (int i = threadIdx.x; i < count; i += blockDim.x) {
-        const int s = (i % horizon)*PUFF_TILE_ROWS + i/horizon;
-        v[s] = values[base + i];
-        r[s] = rewards[base + i];
-        d[s] = dones[base + i];
-        tr[s] = truncations[base + i];
-        imp[s] = importance[base + i];
-    }
-    __syncthreads();
-
-    if (threadIdx.x < rows) {
-        const int row = threadIdx.x;
-        float lastpufferlam = 0;
-        for (int t = horizon-2; t >= 0; t--) {
-            const int s = t*PUFF_TILE_ROWS + row;
-            const int s_next = s + PUFF_TILE_ROWS;
-            if (d[s] || tr[s]) {
-                lastpufferlam = 0;
-                adv[s] = 0;
-                continue;
+    const int lane = threadIdx.x;
+    float next_v = 0, next_r = 0, next_d = 0, next_tr = 0, lastpufferlam = 0;
+    for (int end = horizon; end > 0; end -= width) {
+        const int col = lane % width;
+        const int step = end - width + col;
+        // Pad a partial leading strip on the left. Only real steps are written back.
+        #pragma unroll
+        for (int i = lane / width; i < PUFF_TILE_ROWS; i += 2) {
+            if (i < rows) {
+                const long long src = (long long)(row0 + i)*horizon + max(0, step);
+                v[col][i] = values[src];
+                r[col][i] = rewards[src];
+                d[col][i] = dones[src];
+                tr[col][i] = truncations[src];
+                imp[col][i] = importance[src];
             }
-
-            float nextnonterminal = 1.0 - d[s_next];
-            float nextcontiguous = 1.0 - fminf(d[s_next] + tr[s_next], 1.0f);
-            float rho_t = fminf(imp[s], rho_clip);
-            float c_t = fminf(imp[s], c_clip);
-            float delta = rho_t*(r[s_next] + gamma*v[s_next]*nextnonterminal - v[s]);
-            lastpufferlam = delta + gamma*lambda*c_t*lastpufferlam*nextcontiguous;
-            adv[s] = lastpufferlam;
         }
-    }
-    __syncthreads();
+        __syncwarp();
 
-    // As in the row kernel, the last step of every row is left untouched.
-    for (int i = threadIdx.x; i < count; i += blockDim.x) {
-        const int t = i % horizon;
-        if (t < horizon-1) {
-            advantages[base + i] = adv[t*PUFF_TILE_ROWS + i/horizon];
+        if (lane < rows) {
+            #pragma unroll
+            for (int t = width - 1; t >= 0; --t) {
+                float nextnonterminal = 1.0f - next_d;
+                float nextcontiguous = 1.0f - fminf(next_d + next_tr, 1.0f);
+                float rho_t = fminf(imp[t][lane], rho_clip);
+                float c_t = fminf(imp[t][lane], c_clip);
+                float delta = rho_t * (next_r + gamma*next_v*nextnonterminal - v[t][lane]);
+                // Match the fused multiply-add of the row kernel after unrolling.
+                lastpufferlam = fmaf(gamma*lambda*c_t*lastpufferlam, nextcontiguous, delta);
+                if (d[t][lane] || tr[t][lane] || end - width + t == horizon - 1) {
+                    lastpufferlam = 0;
+                }
+                imp[t][lane] = lastpufferlam;
+                next_v = v[t][lane];
+                next_r = r[t][lane];
+                next_d = d[t][lane];
+                next_tr = tr[t][lane];
+            }
         }
+        __syncwarp();
+
+        // Preserve the caller's last column, which has no next observation.
+        #pragma unroll
+        for (int i = lane / width; i < PUFF_TILE_ROWS; i += 2) {
+            if (i < rows && step >= 0 && step < horizon - 1) {
+                advantages[(long long)(row0 + i)*horizon + step] = imp[col][i];
+            }
+        }
+        __syncwarp();
     }
 }
 
@@ -131,10 +134,9 @@ void compute_puff_advantage_cuda(torch::Tensor values, torch::Tensor rewards,
     vtrace_check_cuda(values, rewards, dones, truncations, importance, advantages, num_steps, horizon);
     TORCH_CHECK(values.is_cuda(), "All tensors must be on GPU");
 
-    if (horizon <= PUFF_TILE_MAX_HORIZON) {
+    if (horizon >= PUFF_TILE_STEPS) {
         int blocks = (num_steps + PUFF_TILE_ROWS - 1) / PUFF_TILE_ROWS;
-        size_t tile_bytes = 6*PUFF_TILE_ROWS*horizon*sizeof(float);
-        puff_advantage_tile_kernel<<<blocks, PUFF_TILE_THREADS, tile_bytes>>>(
+        puff_advantage_tile_kernel<<<blocks, PUFF_TILE_ROWS>>>(
             values.data_ptr<float>(),
             rewards.data_ptr<float>(),
             dones.data_ptr<float>(),

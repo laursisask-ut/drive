@@ -609,7 +609,10 @@ class PuffeRL:
         grad_norm_host = torch.empty(1, pin_memory=True) if overlap_draw else None
         drawn = None
 
-        for mb in range(num_minibatches):
+        # Keep the forward graph local to one minibatch. Skipped updates never run
+        # backward(), so their saved activations must go out of scope before the next forward.
+        def train_minibatch(mb):
+            nonlocal drawn, grad_norm_steps
             profile("train_misc", epoch, nest=True)
 
             if not config["use_rnn"]:
@@ -716,7 +719,7 @@ class PuffeRL:
                         flush=True
                     )
                     self.optimizer.zero_grad()
-                    continue
+                    return advantages
                 if value_loss_max > 0 and value_loss_value > max_outlier * value_loss_max:
                     print(
                         f"Skipping optimizer update at epoch {self.epoch}, minibatch {mb}: "
@@ -724,7 +727,7 @@ class PuffeRL:
                         flush=True
                     )
                     self.optimizer.zero_grad()
-                    continue
+                    return advantages
 
             profile("train_anchor", epoch)
             behavior_anchor_kl_div = newlogprob.new_zeros((), dtype=torch.float32)
@@ -779,6 +782,11 @@ class PuffeRL:
                 else:
                     print("Gradient is not finite, skipping parameter update!")
                 self.optimizer.zero_grad()
+
+            return advantages
+
+        for mb in range(num_minibatches):
+            advantages = train_minibatch(mb)
 
         # Reprioritize experience
         profile("train_misc", epoch)
