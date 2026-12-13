@@ -428,10 +428,10 @@ TORCH_MODULE(SceneEncoderBlock);
 struct SceneEncoderImpl : torch::nn::Module {
     SceneEncoderImpl(int64_t ego_dim_, int64_t hidden_dim_, int num_blocks)
         : ego_dim(ego_dim_), hidden_dim(hidden_dim_) {
-        for (int i = 10; i < 16; i++) ego_state_indices.push_back(i);
-        for (int i = 22; i < ego_dim; i++) ego_state_indices.push_back(i);
-        goal_indices = {16, 17, 20, 21};
-        next_goal_indices = {18, 19, 20, 21};
+        for (int i = 10; i < 17; i++) ego_state_indices.push_back(i);
+        for (int i = 23; i < ego_dim; i++) ego_state_indices.push_back(i);
+        goal_indices = {17, 18, 21, 22};
+        next_goal_indices = {19, 20, 21, 22};
         reward_pref_indices = {0, 1, 3, 4, 5, 6, 7, 8, 9, 2};
 
         map_proj = register_module(
@@ -729,7 +729,7 @@ extern "C" TorchModel* torch_model_load(
         if (name == "Drive") {
             int64_t ego_dim = dim1(state, "policy.ego_encoder.0.weight");
             if (ego_dim != drive_ego_features(dynamics_model)) {
-                throw std::runtime_error("Drive checkpoint uses an incompatible observation layout; retrain for ego history");
+                throw std::runtime_error("Drive checkpoint uses an incompatible ego observation layout");
             }
             int64_t input_size = dim0(state, "policy.ego_encoder.0.weight");
             int64_t hidden_size = dim0(state, "policy.shared_embedding.1.weight");
@@ -752,7 +752,7 @@ extern "C" TorchModel* torch_model_load(
             int64_t ego_state_dim = dim1(state, "encoder.ego_state_proj.0.weight");
             int64_t ego_dim = drive_ego_features(dynamics_model);
             if (ego_state_dim != ego_dim - 16 || dim1(state, "encoder.reward_pref_proj.0.weight") != 10) {
-                throw std::runtime_error("Wayformer checkpoint uses an incompatible observation layout; retrain for ego history");
+                throw std::runtime_error("Wayformer checkpoint uses an incompatible ego observation layout");
             }
             int64_t action_size = dim0(state, "decoder.actor.weight");
             int encoder_blocks = count_indexed_prefix(state, "encoder.blocks.");

@@ -15,6 +15,7 @@
 #include <raylib.h>
 #include <rlgl.h>
 #include <lz4.h>
+#include "pufferlib/ocean/drive/observation.h"
 
 #define DISPLAY_REWARD_COMPONENT_COUNT 12
 #define DISPLAY_ACTION_COMPONENT_COUNT 2
@@ -193,8 +194,8 @@ int main(int argc, char *argv[]) {
     const int other_agent_count = 63;
     const int road_segment_count = 200;
     const int ego_dim = max_obs - other_agent_count * 7 - road_segment_count * 7;
-    // Jerk appends three fields to the 100-field classic ego state.
-    if (ego_dim != 100 && ego_dim != 103) {
+    const int has_goal_speed = ego_dim == drive_ego_features(0) || ego_dim == drive_ego_features(1);
+    if (!has_goal_speed && ego_dim != 100 && ego_dim != 103) {
         fprintf(stderr, "unsupported replay layout: ego_dim=%d\n", ego_dim);
         fclose(file);
         return 1;
@@ -483,14 +484,17 @@ int main(int argc, char *argv[]) {
         float width = obs[t][13] * 15.0f;
         float length = obs[t][14] * 30.0f;
         float goal_radius = obs[t][15] * 3.0f;
-        float goal_x = obs[t][16] / 0.005f;
-        float goal_y = obs[t][17] / 0.005f;
-        float next_goal_x = obs[t][18] / 0.005f;
-        float next_goal_y = obs[t][19] / 0.005f;
-        int remaining_goals = (int)(obs[t][20] + obs[t][21]);
-        float lane_heading_angle_diff = obs[t][22];
-        float lane_lateral_offset = obs[t][23] * 4.0f;
-        float road_speed_limit_kmh = speed_kmh(obs[t][24]);
+        // Older replays have a fixed 1 m/s limit and omit the speed field.
+        float goal_speed = has_goal_speed ? obs[t][16] * MAX_GOAL_SPEED : 1.0f;
+        const float* goals = &obs[t][has_goal_speed ? 17 : 16];
+        float goal_x = goals[0] / 0.005f;
+        float goal_y = goals[1] / 0.005f;
+        float next_goal_x = goals[2] / 0.005f;
+        float next_goal_y = goals[3] / 0.005f;
+        int remaining_goals = (int)(goals[4] + goals[5]);
+        float lane_heading_angle_diff = goals[6];
+        float lane_lateral_offset = goals[7] * 4.0f;
+        float road_speed_limit_kmh = speed_kmh(goals[8]);
 
         // Draw roads beneath the history trail and vehicle outlines.
         int valid_road_points = 0;
@@ -537,11 +541,12 @@ int main(int argc, char *argv[]) {
 
         // History XY pairs are newest first, in the current ego frame.
         // A thicker stroke stays distinct when it follows the centerline exactly.
+        const float* history = &obs[t][has_goal_speed ? EGO_HISTORY_START : 25];
         Vector2 previous = {0.0f, 0.0f};
         for (int k = 0; k < 10; k++) {
             Vector2 position = {
-                obs[t][25 + 2*k] / 0.02f,
-                obs[t][26 + 2*k] / 0.02f,
+                history[2*k] / 0.02f,
+                history[2*k + 1] / 0.02f,
             };
             DrawLineEx(previous, position, 2.0f * line_thickness, GOLD);
             previous = position;
@@ -616,6 +621,7 @@ int main(int argc, char *argv[]) {
         }
 
         DrawText(TextFormat("Road points: %d", valid_road_points), 10, 217, 18, WHITE);
+        DrawText(TextFormat("Goal speed limit: %.2f m/s", goal_speed), 10, 240, 18, WHITE);
 
         const int table_x = 420;
         const int table_y = 8;

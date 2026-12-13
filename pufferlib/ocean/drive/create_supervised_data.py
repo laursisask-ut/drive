@@ -3,10 +3,11 @@ import sys
 import json
 import math
 import itertools
+import random
 from multiprocessing import Pool
 
 import numpy as np
-from pufferlib.ocean.drive.observation import ego_features
+from pufferlib.ocean.drive.observation import HISTORY_START, MAX_GOAL_SPEED, ego_features
 from pufferlib.ocean.drive.road_types import STOP_SIGN, RIGHT_HAND_STOP_LINE, stop_line_fallback_type
 
 from lanelet2.io import Origin, load
@@ -80,16 +81,17 @@ def write_history(data, t, x, y, heading, speed, policy_actions):
     past_steps = np.maximum(t - np.arange(1, 11), 0)
     cosine, sine = np.cos(heading[t]), np.sin(heading[t])
     dx, dy = x[past_steps] - x[t], y[past_steps] - y[t]
-    positions = data[25:45].reshape(-1, 2)
+    history = data[HISTORY_START:ego_features()]
+    positions = history[:20].reshape(-1, 2)
     positions[:, 0] = (dx * cosine + dy * sine) * 0.02
     positions[:, 1] = (-dx * sine + dy * cosine) * 0.02
     delta = heading[past_steps] - heading[t]
-    headings = data[45:65].reshape(-1, 2)
+    headings = history[20:40].reshape(-1, 2)
     headings[:, 0], headings[:, 1] = np.cos(delta), np.sin(delta)
-    data[65:75] = speed[past_steps] / 27.7
+    history[40:50] = speed[past_steps] / 27.7
     # Older speed samples repeat the initial speed if they predate the scenario.
-    data[75:80] = speed[np.maximum(t - np.array([20, 30, 40, 50, 60]), 0)] / 27.7
-    commands = data[80:100].reshape(10, 2)
+    history[50:55] = speed[np.maximum(t - np.array([20, 30, 40, 50, 60]), 0)] / 27.7
+    commands = history[55:75].reshape(10, 2)
     commands[:] = 0  # Normalized physical zero: no acceleration or steering.
     count = min(t, 10)
     commands[:count] = policy_actions[t-count:t][::-1]
@@ -126,6 +128,13 @@ def process_scenario(filepath):
         raise ValueError(f"{filepath}: need matching trajectories extending beyond 3 steps")
     ego_dim = ego_features()
     inputs = np.zeros((sample_count, ego_dim + 63 * 7 + 200 * 7), dtype=np.float32)
+    # One arrival speed limit for all stops on this trajectory, in m/s.
+    goal_speed = scenario["ego"].get("goal_speed")
+    if goal_speed is None:
+        goal_speed = random.uniform(0.0, MAX_GOAL_SPEED)
+    if not 0.0 <= goal_speed <= MAX_GOAL_SPEED:
+        raise ValueError(f"{filepath}: goal_speed must be in [0, {MAX_GOAL_SPEED}] m/s")
+    inputs[:, 16] = goal_speed / MAX_GOAL_SPEED
     expert_actions = np.zeros((steps, 2), dtype=np.int32)
     expert_actions[:, 0] = ACCELERATION_VALUES.index(0.0)
     expert_actions[:, 1] = STEERING_VALUES.index(0.0)
@@ -236,16 +245,16 @@ def process_scenario(filepath):
         data[13] = scenario["ego"]["width"] / 15.0
         data[14] = scenario["ego"]["length"] / 30.0
         data[15] = 1.0  # Goal radius / 3 m
-        data[16:18] = rel_goal_x * 0.005, rel_goal_y * 0.005
-        data[18:20] = rel_next_goal_x * 0.005, rel_next_goal_y * 0.005
+        data[17:19] = rel_goal_x * 0.005, rel_goal_y * 0.005
+        data[19:21] = rel_next_goal_x * 0.005, rel_next_goal_y * 0.005
         remaining = scenario["ego"].get("remaining_goals", 3)
         if isinstance(remaining, list):
             remaining = remaining[t]
-        data[20] = remaining >= 2
-        data[21] = remaining >= 1
-        data[22] = lane_heading_angle_diff
-        data[23] = lateral_offset / 4.0
-        data[24] = (speed_limit_kph if speed_limit_kph > 0 else 50.0) / 3.6 / 27.7
+        data[21] = remaining >= 2
+        data[22] = remaining >= 1
+        data[23] = lane_heading_angle_diff
+        data[24] = lateral_offset / 4.0
+        data[25] = (speed_limit_kph if speed_limit_kph > 0 else 50.0) / 3.6 / 27.7
         write_history(data, t, **trajectory, policy_actions=policy_actions)
 
         assert len(scenario["others"]) <= 63

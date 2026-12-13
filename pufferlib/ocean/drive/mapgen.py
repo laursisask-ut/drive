@@ -21,6 +21,7 @@ from ctypes import (
     c_float,
     c_int,
     c_size_t,
+    c_ubyte,
     c_void_p,
     cast,
     memmove,
@@ -109,6 +110,7 @@ class Entity(Structure):
         ("cumulative_displacement", c_float),
         ("displacement_sample_count", c_int),
         ("goal_radius", c_float),
+        ("goal_speed", c_float),
         ("max_speed", c_float),
         ("lane_center_reward_coefficient", c_float),
         ("comfort_reward_coefficient", c_float),
@@ -148,6 +150,8 @@ class Entity(Structure):
         ("ego_history", (c_float * 7) * HISTORY_CAPACITY),
         ("hidden_vehicles", HiddenVehicle * 3),
         ("hidden_vehicles_update_step", c_int),
+        ("random_goal_stops_enabled", c_ubyte),
+        ("intermediate_stop", c_ubyte),
     ]
 
 class StaticRoadEntity(Structure):
@@ -1253,7 +1257,7 @@ agents_per_generated_map = int(os.getenv("AGENTS_PER_MAP", "5120"))
 stationary_objects_per_generated_map = 2048
 pedestrians_per_generated_map = 8192
 obstacles_per_generated_map = 1024
-goals_per_agent = int(os.getenv("GOALS_PER_AGENT", "8"))
+goals_per_agent = int(os.getenv("GOALS_PER_AGENT", "12"))
 
 _native_geometry = None
 
@@ -1281,7 +1285,7 @@ def get_native_geometry():
     def lane_geometry():
         for lane in lanes:  # Newly discovered successors are visited in this loop.
             line = to2D(lane.centerline)
-            following = [lane_index(n) for n in routing_graph.following(lane, withLaneChanges=True)]
+            following = [lane_index(n) for n in routing_graph.following(lane, withLaneChanges=False)]
             yield [(p.x, p.y) for p in line], following, length(line), lanelet_speed_limit(lane)
 
     parking = ((p.pose, p.border_id, p.outward_sign, p.first_segment, p.end_segment,
@@ -1444,6 +1448,8 @@ def save_map_binary(map_tuple, path):
                 raw_type |= LANE_LEFT_TURN_FLAG
             if is_object and ent.observation_errors_enabled:
                 raw_type |= 0x800  # MAP_OBSERVATION_ERRORS_FLAG
+            if is_object and ent.random_goal_stops_enabled:
+                raw_type |= 0x2000  # MAP_RANDOM_GOAL_STOPS_FLAG
             if ent.type == TRAFFIC_LIGHT_STOP_LINE and getattr(ent, "traffic_light_off_type", 0) == STOP_SIGN:
                 raw_type |= TRAFFIC_LIGHT_YIELD_FLAG
             f.write(struct.pack("ii", raw_type, size))

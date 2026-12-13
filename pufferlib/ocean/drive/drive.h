@@ -39,6 +39,7 @@
 #define MAP_TRAFFIC_LIGHT_YIELD_FLAG 0x200
 #define MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG 0x400
 #define MAP_LANE_LEFT_TURN_FLAG 0x1000
+#define MAP_RANDOM_GOAL_STOPS_FLAG 0x2000
 
 #define TRAFFIC_LIGHT_OFF 0
 #define TRAFFIC_LIGHT_RED 1
@@ -50,6 +51,7 @@
 
 // Minimum distance to goal position
 #define MIN_DISTANCE_TO_GOAL 2.0f
+#define INTERMEDIATE_STOP_PROBABILITY 0.20
 
 // Actions
 #define NOOP 0
@@ -1058,6 +1060,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
 	    // Read base entity data
         fread(&e->type, sizeof(int), 1, file);
         e->observation_errors_enabled = (e->type & MAP_OBSERVATION_ERRORS_FLAG) != 0;
+        e->random_goal_stops_enabled = (e->type & MAP_RANDOM_GOAL_STOPS_FLAG) != 0;
         int is_v2 = (e->type & 256) != 0;
         int has_light_sequence = (e->type & MAP_TRAFFIC_LIGHT_SEQUENCE_FLAG) != 0;
         int turns_left = (e->type & MAP_LANE_LEFT_TURN_FLAG) != 0;
@@ -1109,6 +1112,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
             e->speed_limit_coefficient = 1e-3f;
             e->lane_center_bias = 0.0f;
             e->goal_radius = 1.0f;
+            e->goal_speed = 1.0f; // Fixed for binary maps used by validation and visualize.
         }
         // Read remaining scalar fields
         fread(&e->width, sizeof(float), 1, file);
@@ -2277,9 +2281,8 @@ int check_lane_aligned(Entity* car, const StaticRoadEntity* lane, int geometry_i
     float heading_2 = atan2f(heading_y2, heading_x2);
     float heading = (heading_1 + heading_2) / 2.0f;
 
-    // Normalize to [-pi, pi]
-    if (heading > M_PI) heading -= 2.0f * M_PI;
-    if (heading < -M_PI) heading += 2.0f * M_PI;
+    // Average along the shorter arc when the two segments straddle +/- pi.
+    if (fabsf(heading_1 - heading_2) > PI) heading -= copysignf(PI, heading);
 
     // Compute heading difference
     float car_heading = car->heading; // radians
@@ -3907,29 +3910,33 @@ static void write_ego_observation(const Drive* env, const Entity* e, float* obs)
     obs[12] = e->max_speed == 0.0f ? 1.0f : fminf(e->max_speed / MAX_SPEED, 1.0f);
     obs[13] = e->width / MAX_VEH_WIDTH;
     obs[14] = e->length / MAX_VEH_LEN;
-    // Goal geometry and remaining-goal flags.
+    // Goal radius, arrival speed limit, geometry and remaining-goal flags.
     obs[15] = e->goal_radius / 3.0f;
+    obs[16] = e->goal_speed / MAX_GOAL_SPEED;
     float dx = e->goal_position_x - e->x, dy = e->goal_position_y - e->y;
-    obs[16] = (dx * c + dy * s) * 0.005f;
-    obs[17] = (-dx * s + dy * c) * 0.005f;
-    int next = e->multi_goal_idx + 1;
-    if (next < e->multi_goal_count) {
+    obs[17] = (dx * c + dy * s) * 0.005f;
+    obs[18] = (-dx * s + dy * c) * 0.005f;
+    // A stop looks like the route end until the vehicle completes it.
+    int remaining = e->reached_final_goal ? 0 : e->multi_goal_count > 0
+        ? e->multi_goal_count - e->multi_goal_idx : 1;
+    bool show_next = remaining >= 2 && !e->intermediate_stop;
+    if (show_next) {
+        int next = e->multi_goal_idx + 1;
         dx = e->multi_goal_position_x[next] - e->x;
         dy = e->multi_goal_position_y[next] - e->y;
     }
-    obs[18] = (dx * c + dy * s) * 0.005f;
-    obs[19] = (-dx * s + dy * c) * 0.005f;
-    int remaining = e->reached_final_goal ? 0 : e->multi_goal_count > 0
-        ? e->multi_goal_count - e->multi_goal_idx : 1;
-    obs[20] = remaining >= 2;
-    obs[21] = remaining >= 1;
+    obs[19] = (dx * c + dy * s) * 0.005f;
+    obs[20] = (-dx * s + dy * c) * 0.005f;
+    obs[21] = show_next;
+    obs[22] = remaining >= 1;
     // Current lane-relative pose.
-    obs[22] = e->lane_heading_angle_diff;
-    obs[23] = e->metrics_array[LANE_LATERAL_OFFSET_IDX] > -100.0f
+    obs[23] = e->lane_heading_angle_diff;
+    obs[24] = e->metrics_array[LANE_LATERAL_OFFSET_IDX] > -100.0f
         ? e->metrics_array[LANE_LATERAL_OFFSET_IDX] / 4.0f : 0.0f;
-    obs[24] = (e->current_lane_idx >= 0 && e->current_lane_idx < env->num_roads
+    obs[25] = (e->current_lane_idx >= 0 && e->current_lane_idx < env->num_roads
         ? road_speed_limit(&env->static_road_entities[e->current_lane_idx]) : DEFAULT_SPEED_LIMIT) / MAX_SPEED;
     // Ten past poses (XY and heading cos/sin), speeds and selected commands.
+    float* history = obs + EGO_HISTORY_START;
     int index = e->ego_history_head;
     for (int k = 0; k < 10; k++) {
         if (index == 0) index = EGO_HISTORY_CAPACITY;
@@ -3937,24 +3944,24 @@ static void write_ego_observation(const Drive* env, const Entity* e, float* obs)
         const float* h = e->ego_history[index];
         dx = h[0] - e->x;
         dy = h[1] - e->y;
-        obs[25 + 2*k] = (dx * c + dy * s) * 0.02f;
-        obs[25 + 2*k + 1] = (-dx * s + dy * c) * 0.02f;
-        obs[45 + 2*k] = h[2] * c + h[3] * s;
-        obs[45 + 2*k + 1] = h[3] * c - h[2] * s;
-        obs[65 + k] = h[4] / MAX_SPEED;
-        obs[80 + 2*k] = h[5];
-        obs[80 + 2*k + 1] = h[6];
+        history[2*k] = (dx * c + dy * s) * 0.02f;
+        history[2*k + 1] = (-dx * s + dy * c) * 0.02f;
+        history[20 + 2*k] = h[2] * c + h[3] * s;
+        history[20 + 2*k + 1] = h[3] * c - h[2] * s;
+        history[40 + k] = h[4] / MAX_SPEED;
+        history[55 + 2*k] = h[5];
+        history[55 + 2*k + 1] = h[6];
     }
     // Speeds 20, 30, 40, 50 and 60 steps ago, adjacent to recent speeds.
     for (int k = 0; k < 5; k++) {
         int lag = 20 + 10*k;
         int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - lag) % EGO_HISTORY_CAPACITY;
-        obs[75 + k] = e->ego_history[index][4] / MAX_SPEED;
+        history[50 + k] = e->ego_history[index][4] / MAX_SPEED;
     }
     if (env->dynamics_model == JERK) {
-        obs[100] = e->steering_angle / M_PI;
-        obs[100 + 1] = e->a_long < 0 ? e->a_long / (-JERK_LONG[0]) : e->a_long / JERK_LONG[3];
-        obs[100 + 2] = e->a_lat / JERK_LAT[2];
+        obs[CLASSIC_EGO_FEATURES] = e->steering_angle / M_PI;
+        obs[CLASSIC_EGO_FEATURES + 1] = e->a_long < 0 ? e->a_long / (-JERK_LONG[0]) : e->a_long / JERK_LONG[3];
+        obs[CLASSIC_EGO_FEATURES + 2] = e->a_lat / JERK_LAT[2];
     }
 }
 
@@ -4357,6 +4364,17 @@ int subsample_scenario() {
     return getenv("SUBSAMPLE_SCENARIO") && strcmp(getenv("SUBSAMPLE_SCENARIO"), "1") == 0;
 }
 
+static void set_route_goal(const Drive* env, Entity* e) {
+    int idx = e->multi_goal_idx;
+    e->goal_position_x = e->multi_goal_position_x[idx];
+    e->goal_position_y = e->multi_goal_position_y[idx];
+    e->goal_position_z = e->multi_goal_position_z[idx];
+    // Sample once on activation so the goal stays consistent across observations.
+    e->intermediate_stop = e->random_goal_stops_enabled && !env->use_goal_generation &&
+        idx + 1 < e->multi_goal_count &&
+        rand() / ((double)RAND_MAX + 1.0) < INTERMEDIATE_STOP_PROBABILITY;
+}
+
 void c_reset(Drive* env){
     memset(env->rewards, 0, env->active_agent_count * sizeof(float));
     memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
@@ -4410,7 +4428,9 @@ void c_reset(Drive* env){
             env->export_log.action_indices[i] = -1;
         }
     }
-    if (subsample_scenario() && env->scenario_length > 91) {
+    bool subsample = subsample_scenario();
+    bool trajectory_goal = short_term_goals() || subsample;
+    if (subsample && env->scenario_length > 91) {
         env->init_steps = time(NULL) % (env->scenario_length - 91);
     }
     env->timestep = env->init_steps;
@@ -4428,6 +4448,7 @@ void c_reset(Drive* env){
         env->entities[agent_idx].reached_final_goal = 0;
         env->entities[agent_idx].sampled_new_goal = 0;
         env->entities[agent_idx].multi_goal_idx = 0;
+        env->entities[agent_idx].intermediate_stop = 0;
         env->entities[agent_idx].metrics_array[COLLISION_IDX] = 0.0f;
         env->entities[agent_idx].metrics_array[OFFROAD_IDX] = 0.0f;
         env->entities[agent_idx].metrics_array[REACHED_GOAL_IDX] = 0.0f;
@@ -4436,20 +4457,16 @@ void c_reset(Drive* env){
         env->entities[agent_idx].cumulative_displacement = 0.0f;
         env->entities[agent_idx].displacement_sample_count = 0;
 
-        if (env->use_goal_generation) {
-            env->entities[agent_idx].goal_position_x = env->entities[agent_idx].init_goal_x;
-            env->entities[agent_idx].goal_position_y = env->entities[agent_idx].init_goal_y;
-        } else if (env->entities[agent_idx].multi_goal_count > 0) {
-            env->entities[agent_idx].goal_position_x = env->entities[agent_idx].multi_goal_position_x[0];
-            env->entities[agent_idx].goal_position_y = env->entities[agent_idx].multi_goal_position_y[0];
-            env->entities[agent_idx].goal_position_z = env->entities[agent_idx].multi_goal_position_z[0];
-        }
-
-        if (short_term_goals() || subsample_scenario()) {
-            int goal_timestep = fmin(env->timestep + 90, env->entities[agent_idx].array_size - 1);
-            env->entities[agent_idx].goal_position_x = env->entities[agent_idx].traj_x[goal_timestep];
-            env->entities[agent_idx].goal_position_y = env->entities[agent_idx].traj_y[goal_timestep];
-            env->entities[agent_idx].goal_timestep = goal_timestep;
+        Entity* e = &env->entities[agent_idx];
+        if (trajectory_goal) {
+            e->goal_timestep = fmin(env->timestep + 90, e->array_size - 1);
+            e->goal_position_x = e->traj_x[e->goal_timestep];
+            e->goal_position_y = e->traj_y[e->goal_timestep];
+        } else if (env->use_goal_generation) {
+            e->goal_position_x = e->init_goal_x;
+            e->goal_position_y = e->init_goal_y;
+        } else if (e->multi_goal_count > 0) {
+            set_route_goal(env, e);
         }
 
         compute_road_metrics(env, agent_idx);
@@ -4499,10 +4516,10 @@ static bool is_final_goal(const Entity* e, bool short_term) {
 }
 
 static float distance_to_goal(const Entity* e, bool final_goal) {
-    if (final_goal)
+    if (final_goal || e->intermediate_stop)
         return relative_distance_2d(e->x, e->y, e->goal_position_x, e->goal_position_y);
 
-    // Large vehicles can pass intermediate goals with any part of the body.
+    // Large vehicles can pass ordinary waypoints with any part of the body.
     float cos_heading = e->heading_x;
     float sin_heading = e->heading_y;
 
@@ -4519,6 +4536,15 @@ static float distance_to_goal(const Entity* e, bool final_goal) {
 
 float compute_distance_to_goal(Entity* e) {
     return distance_to_goal(e, is_final_goal(e, short_term_goals()));
+}
+
+static bool at_route_goal(const Entity* e, bool short_term, float speed) {
+    if (e->reached_final_goal) return false;
+    bool final_goal = is_final_goal(e, short_term);
+    bool arrival_ok = final_goal
+        ? e->current_lane_idx == -1 || e->metrics_array[LANE_ALIGNED_IDX]
+        : !e->intermediate_stop || speed == 0.0f || speed < e->goal_speed;
+    return arrival_ok && distance_to_goal(e, final_goal) < e->goal_radius;
 }
 
 void c_step(Drive* env){
@@ -4675,9 +4701,8 @@ void c_step(Drive* env){
             }
         }
 
-        bool final_goal = is_final_goal(e, short_term);
-        if (!e->reached_final_goal && (!final_goal || speed < 1.0f) &&
-            distance_to_goal(e, final_goal) < e->goal_radius) {
+        if (at_route_goal(e, short_term, speed)) {
+            bool final_goal = is_final_goal(e, short_term);
             env->rewards[i] += env->reward_goal;
             record_reward_component(env, i, REWARD_COMPONENT_GOAL, env->reward_goal);
             env->logs[i].num_goals_reached += 1;
@@ -4695,12 +4720,8 @@ void c_step(Drive* env){
             } else {
                 e->sampled_new_goal = 1;
                 if (e->multi_goal_count > 0) {
-                    int goal_idx = ++e->multi_goal_idx;
-                    if (!final_goal) {
-                        e->goal_position_x = e->multi_goal_position_x[goal_idx];
-                        e->goal_position_y = e->multi_goal_position_y[goal_idx];
-                        e->goal_position_z = e->multi_goal_position_z[goal_idx];
-                    }
+                    ++e->multi_goal_idx;
+                    if (!final_goal) set_route_goal(env, e);
                 } else {
                     env->terminals[i] = 1;
                 }
@@ -4974,8 +4995,8 @@ void draw_agent_obs(Drive* env, int agent_index, int mode, int obs_only, int las
     float px = env->entities[active_idx].x;
     float py = env->entities[active_idx].y;
     // draw goal
-    float goal_x = agent_obs[16] * 200;
-    float goal_y = agent_obs[17] * 200;
+    float goal_x = agent_obs[17] * 200;
+    float goal_y = agent_obs[18] * 200;
     if(mode == 0 ){
         DrawSphere((Vector3){goal_x, goal_y, 1}, 0.5f, LIGHTGREEN);
         DrawCircle3D((Vector3){goal_x, goal_y, 0.1f}, env->goal_radius, (Vector3){0, 0, 1}, 90.0f, Fade(LIGHTGREEN, 0.3f));

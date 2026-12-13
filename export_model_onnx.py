@@ -1,5 +1,4 @@
 import sys
-import numpy as np
 import onnxruntime
 import torch
 from types import SimpleNamespace
@@ -19,7 +18,8 @@ model.load_state_dict(
 )
 model.eval()
 
-torch.onnx.export(model, (torch.zeros((1, 1941), dtype=torch.float32),), "transformer.onnx", input_names=["input"], output_names=["acceleration", "steering", "value"])
+example = torch.zeros((1, model.encoder.ego_dim + (63 + 200) * 7), dtype=torch.float32)
+torch.onnx.export(model, (example,), "transformer.onnx", input_names=["input"], output_names=["acceleration", "steering", "value"])
 
 print("testing inference")
 
@@ -30,4 +30,4 @@ ort = onnxruntime.InferenceSession("transformer.onnx", providers=[
             })
         ])
 
-print(ort.run(None, {"input": np.zeros((1, 1941), dtype=np.float32)}))
+print(ort.run(None, {"input": example.numpy()}))

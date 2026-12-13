@@ -13,7 +13,7 @@ import wandb
 
 
 from pufferlib.ocean.torch import Wayformer
-from pufferlib.ocean.drive.observation import ego_features
+from pufferlib.ocean.drive.observation import HISTORY_START, MAX_GOAL_SPEED, ego_features
 
 class PregeneratedDataset(Dataset):
     def __init__(self, archive_path):
@@ -25,7 +25,7 @@ class PregeneratedDataset(Dataset):
             self.inputs = torch.from_numpy(inputs).to(torch.float32)
             # Hide reward preferences and all history in both splits, keeping the full shape.
             self.inputs[..., :10] = 0
-            self.inputs[..., 25:ego_features()] = 0
+            self.inputs[..., HISTORY_START:ego_features()] = 0
             self.actions = torch.from_numpy(data["actions"]).to(torch.int64)
             self.waypoints = torch.from_numpy(data["waypoints"]).to(torch.float32)
             self.waypoint_masks = torch.from_numpy(data["waypoint_masks"]).to(torch.bool)
@@ -62,7 +62,7 @@ def main():
     # features too. Preferences enter through both a token and FiLM conditioning.
     history_columns = [
         i for i, obs_index in enumerate(model.encoder.ego_state_indices)
-        if 25 <= obs_index < model.encoder.ego_dim
+        if HISTORY_START <= obs_index < model.encoder.ego_dim
     ]
     with torch.no_grad():
         model.encoder.ego_state_proj[0].weight[:, history_columns] = 0
@@ -84,6 +84,8 @@ def main():
 
     dataset = PregeneratedDataset("supervised_data.npz")
     train_dataset, val_dataset = random_split(dataset, [0.9, 0.1])
+    # Match the 1 m/s arrival limit used by the simulator on evaluation maps.
+    dataset.inputs[val_dataset.indices, :, 16] = 1.0 / MAX_GOAL_SPEED
 
     train_loader = DataLoader(FlattenedDataset(train_dataset), batch_size=batch_size, shuffle=True, drop_last=True)
     val_loader = DataLoader(FlattenedDataset(val_dataset), batch_size=batch_size)

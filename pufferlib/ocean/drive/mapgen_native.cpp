@@ -278,6 +278,7 @@ static std::vector<double> place_drivers(Entity* data, const Geometry& g, Occupa
         e.goal_position_x = -goals[0][0];
         e.goal_position_y = -goals[0][1];
         e.multi_goal_count = int(goals.size());
+        e.random_goal_stops_enabled = 1;
         e.multi_goal_position_x = allocate<float>(goals.size());
         e.multi_goal_position_y = allocate<float>(goals.size());
         e.multi_goal_position_z = allocate<float>(goals.size(), true);
@@ -456,6 +457,7 @@ static void sample_parameters(Entity& e, double speed, Random& rng) {
     e.speed_limit_coefficient = rng.uniform(0, 2e-3);
     e.lane_center_bias = rng.uniform(-0.3, 0.3);
     e.goal_radius = rng.uniform(0.5, 3);
+    e.goal_speed = rng.uniform(0, MAX_GOAL_SPEED);
     e.object_detection_distance = rng.uniform(40, 60);
     e.observation_errors_enabled = rng.unit() < 0.25;
     e.hide_other_vehicles_fraction = rng.uniform(0.01, 0.04);

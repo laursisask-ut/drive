@@ -75,6 +75,7 @@ struct Entity {
     float cumulative_displacement;
     int displacement_sample_count;
     float goal_radius;
+    float goal_speed; // Arrival speed limit in m/s for intermediate stops.
     float max_speed;
     float lane_center_reward_coefficient;
     float comfort_reward_coefficient;
@@ -120,6 +121,9 @@ struct Entity {
 
     HiddenVehicle hidden_vehicles[MAX_HIDDEN_VEHICLES];
     int hidden_vehicles_update_step; // Last sampled timestep + 1; zero means never.
+
+    unsigned char random_goal_stops_enabled;
+    unsigned char intermediate_stop; // Current goal requires a stop, but the route continues.
 };
 
 static inline void free_entity_channels(Entity* entity) {
