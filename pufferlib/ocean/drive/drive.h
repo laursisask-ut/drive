@@ -52,13 +52,13 @@
 
 // Minimum distance to goal position
 #define MIN_DISTANCE_TO_GOAL 2.0f
-#define INTERMEDIATE_STOP_PROBABILITY 0.20
+#define INTERMEDIATE_STOP_PROBABILITY 0.10
 
 // Actions
 #define NOOP 0
 #define REVERSE_ENGAGE_STEPS 3
 #define MAX_REVERSE_SPEED (5.0f / 3.6f)
-#define REVERSE_REWARD (-0.002f)
+#define REVERSE_REWARD (-0.001f)
 
 // Dynamics Models
 #define CLASSIC 0
@@ -3394,13 +3394,13 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             steering = STEERING_VALUES[steering_index];
         }
         float speed_squared = agent->vx * agent->vx + agent->vy * agent->vy;
-        // Count applied commands before gain and friction. Braking to a stop
-        // does not count as a command issued at rest.
+        // Check the applied command before gain and friction. Braking to a stop
+        // still counts as hard braking while moving.
+        bool hard_braking_at_rest = speed_squared == 0.0f && acceleration == ACCELERATION_VALUES[0];
         if (!can_reverse(env, agent)) {
             agent->reverse_steps = 0;
         } else if (agent->reverse_steps < REVERSE_ENGAGE_STEPS) {
-            bool hold = speed_squared == 0.0f && acceleration == ACCELERATION_VALUES[0];
-            agent->reverse_steps = hold ? agent->reverse_steps + 1 : 0;
+            agent->reverse_steps = hard_braking_at_rest ? agent->reverse_steps + 1 : 0;
         }
         bool reversing = agent->reverse_steps == REVERSE_ENGAGE_STEPS;
         if (reversing && acceleration < 0.0f) acceleration = -1.0f;
@@ -3478,7 +3478,8 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         agent->vy = new_vy;
         agent->steering_angle = steering;
 
-        float longitudinal_multiplier = reversing ? 0.0f : comfort_penalty_multiplier(acceleration);
+        float longitudinal_multiplier = (reversing || hard_braking_at_rest)
+            ? 0.0f : comfort_penalty_multiplier(acceleration);
         float lateral_multiplier = comfort_penalty_multiplier(fabsf(a_lat));
         int comfort_violations = changed_actions + (longitudinal_multiplier > 0.0f) + (lateral_multiplier > 0.0f);
         if (comfort_violations > 0) {
