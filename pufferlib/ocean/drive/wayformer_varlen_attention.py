@@ -6,7 +6,7 @@
   out bf16 [T, 4, 32];  out[i,h] = sum_j softmax_j(q_i.k_j/sqrt(32) + bias_j) v_j over j in i's sequence.
 
 Sequences are sorted by length (descending) on device and split into buckets of 32 key positions
-(L in (32(n-1), 32n], n=1..8). Each bucket runs persistent Gluon/tcgen05 kernels specialised for N=32n
+(L in (32(n-1), 32n], n=1..8). Short scenes use Triton. Longer ones run persistent Gluon/tcgen05 kernels specialised for N=32n
 keys (tight tiles: N split into power-of-two MMA pieces, warps whose 32 query rows are all past the
 sequence end skip the softmax). Forward: q tiles of 128 rows, S = QK^T (+bias folded in as an extra K=16
 MMA, hi/lo bf16 split) in TMEM, softmax in 1 thread/row, P aliased into TMEM as the PV MMA operand.
@@ -306,7 +306,7 @@ def _mma_dq(ds_s, k_s, acc_tmem, X: gl.constexpr):
 
 
 @gluon.jit
-def _bwdn_kernel(dq32, dq64, dq128, dq256, do32, do64, do128, do256, Bias, CU, Perm, Cnt, Out, DOut, Lse, DQKV, T,
+def _bwdn_kernel(dq32, dq64, dq128, dq256, do32, do64, do128, do256, Bias, SS, SLn, Cnt, Out, DOut, Lse, DQKV, T,
                  H: gl.constexpr, D: gl.constexpr, N: gl.constexpr, NA: gl.constexpr, BUCKET: gl.constexpr,
                  C: gl.constexpr, SCALE: gl.constexpr, SL: gl.constexpr, num_warps: gl.constexpr):
     B_: gl.constexpr = 128
@@ -361,9 +361,8 @@ def _bwdn_kernel(dq32, dq64, dq128, dq256, do32, do64, do128, do256, Bias, CU, P
     for w in range(pid, n_units, nprog):
         si = w // H
         h = w % H
-        s = gl.load(Perm + lo + si)
-        start = gl.load(CU + s)
-        L = gl.load(CU + s + 1) - start
+        start = gl.load(SS + lo + si)
+        L = gl.load(SLn + lo + si)
         RK1: gl.constexpr = N - B_
         mbarrier.expect(ld_bar, (2 * N + 2 * (N if NKV == 1 else 128 + RK1)) * D * 2)
         _tma_span(dq32, dq64, dq128, dq256, N, start, h * D, ld_bar, q_s, 0)
@@ -771,7 +770,47 @@ def _bwd_dkdv_kernel(QKV, Bias, CU, Perm, Cnt, NB, SKIP1: tl.constexpr, DO, Lse,
             tl.store(optr + 2 * H * D, dv.to(DQKV.dtype.element_ty), mn[:, None])
 
 
-
+# Short scenes fit in registers. In backward recompute their probabilities
+# and softmax reduction, saving the reads of Out and Lse.
+@triton.jit
+def _short_attention(QKV, Bias, SS, SLn, Count, Out, DOut, DQKV,
+                     SCALE: tl.constexpr, BWD: tl.constexpr):
+    pid = tl.program_id(0)
+    lo = tl.load(Count + 1)
+    hi = tl.load(Count)
+    scene = lo + pid // 4
+    if scene >= hi:
+        return
+    head = pid % 4
+    start = tl.load(SS + scene)
+    length = tl.load(SLn + scene)
+    r = tl.arange(0, 32)
+    keep = r < length
+    col = head * 32 + tl.arange(0, 32)
+    row = start + r
+    src = start.to(tl.int64) * 384 + (r[:, None] * 384 + col[None, :])
+    dst = start.to(tl.int64) * 128 + (r[:, None] * 128 + col[None, :])
+    q = tl.load(QKV + src, keep[:, None], 0.)
+    k = tl.load(QKV + src + 128, keep[:, None], 0.)
+    v = tl.load(QKV + src + 256, keep[:, None], 0.)
+    bias = tl.load(Bias + row, keep, -float("inf"))
+    s = tl.dot(q, tl.trans(k)) * SCALE + bias[None, :] * 1.4426950408889634
+    numer = tl.exp2(s - tl.max(s, 1)[:, None])
+    p = numer * (1. / tl.sum(numer, 1))[:, None]
+    if BWD:
+        dy = tl.load(DOut + dst, keep[:, None], 0.)
+        dp = tl.dot(dy, tl.trans(v))
+        delta = tl.sum(dp * p, 1)
+        ds = (p * (dp - delta[:, None])).to(tl.bfloat16)
+        dv = tl.dot(tl.trans(p.to(tl.bfloat16)), dy)
+        tl.store(DQKV + src + 256, dv, keep[:, None])
+        dk = tl.dot(tl.trans(ds), q)
+        tl.store(DQKV + src + 128, dk * 0.1767766952966369, keep[:, None])
+        dq = tl.dot(ds, k)
+        tl.store(DQKV + src, dq * 0.1767766952966369, keep[:, None])
+    else:
+        out = tl.dot(p.to(tl.bfloat16), v)
+        tl.store(Out + dst, out, keep[:, None])
 
 
 # ----------------------------------------------------------------------------- host side
@@ -829,7 +868,8 @@ def _descs(t2d):
     return [TensorDescriptor.from_tensor(t2d, [r, D_], _LAY) for r in (32, 64, 128, 256)]
 
 
-def _schedule(cu_seqlens):
+def attention_schedule(cu_seqlens):
+    """Shared length buckets for all self-attention layers in a packed batch."""
     lens = cu_seqlens[1:] - cu_seqlens[:-1]
     perm = torch.argsort(lens, descending=True)
     thr = torch.arange(0, NB_ + 1, device=lens.device, dtype=lens.dtype) * 32
@@ -839,38 +879,40 @@ def _schedule(cu_seqlens):
     ss = torch.cat([cu_seqlens[perm], pad]).to(torch.int32)            # sorted starts (+pad)
     sl = torch.cat([lens[perm], pad]).to(torch.int32)                  # sorted lengths (+pad)
     perm32 = torch.cat([perm.to(torch.int32), perm.new_zeros(1, dtype=torch.int32)])
-    return torch.stack([ss, sl, perm32]), cnt
+    return torch.stack([ss, sl, perm32]).contiguous(), cnt.contiguous()
 
 
 @torch.library.custom_op("puffer_wayformer::varlen_attention_fwd", mutates_args=())
-def _fwd_op(qkv: torch.Tensor, bias: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _fwd_op(qkv: torch.Tensor, bias: torch.Tensor, cu_seqlens: torch.Tensor, sched: torch.Tensor, cnt: torch.Tensor,
+            max_seqlen: int) -> tuple[torch.Tensor, torch.Tensor]:
     T = qkv.shape[0]
     dev = qkv.device
     out = torch.empty((T, H_, D_), dtype=torch.bfloat16, device=dev)
     lse = torch.empty((H_, T), dtype=torch.float32, device=dev)
-    sched, cnt = _schedule(cu_seqlens)
     if T == 0:
-        return out, lse, sched, cnt
+        return out, lse
     nsm = _num_sms(dev)
     ds = _descs(qkv.view(T, 3 * H_ * D_))
     ss, sl = sched[0], sched[1]
     for n in range(1, NB_ + 1):
         if max_seqlen >= 0 and 32 * (n - 1) >= max_seqlen:
             break
+        if n == 1:
+            _short_attention[((cu_seqlens.numel() - 1) * H_,)](
+                qkv, bias, ss, sl, cnt, out, None, None, _C, False, num_warps=1)
+            continue
         _fwdn_kernel[(nsm * FWD_CTAS[n],)](*ds, bias, ss, sl, cnt, out, lse, T, H=H_, D=D_, BUCKET=n, C=_C, SL=32,
                                             BSCALE=D_ ** 0.5, WSKIP=True, num_warps=4, **_fwd_params(n))
     if max_seqlen < 0 or max_seqlen > 32 * NB_:
         _fwd_tail_kernel[(nsm * 2,)](qkv, bias, cu_seqlens, sched[2], cnt, out, lse, T, H=H_, D=D_, BM=64, BN=64, C=_C,
                                      num_warps=4, num_stages=1)
-    return out, lse, sched, cnt
+    return out, lse
 
 
 @_fwd_op.register_fake
-def _(qkv, bias, cu_seqlens, max_seqlen):
+def _(qkv, bias, cu_seqlens, sched, cnt, max_seqlen):
     T = qkv.shape[0]
-    B1 = cu_seqlens.shape[0]
-    return (qkv.new_empty((T, H_, D_)), qkv.new_empty((H_, T), dtype=torch.float32),
-            cu_seqlens.new_empty((3, B1), dtype=torch.int32), cu_seqlens.new_empty((NB_ + 2,), dtype=torch.int32))
+    return qkv.new_empty((T, H_, D_)), qkv.new_empty((H_, T), dtype=torch.float32)
 
 
 @torch.library.custom_op("puffer_wayformer::varlen_attention_bwd", mutates_args=())
@@ -890,6 +932,10 @@ def _bwd_op(qkv: torch.Tensor, bias: torch.Tensor, cu_seqlens: torch.Tensor, sch
     for n in range(1, NB_ + 1):
         if max_seqlen >= 0 and 32 * (n - 1) >= max_seqlen:
             break
+        if n == 1:
+            _short_attention[(B * H_,)](
+                qkv, bias, ss, sl, cnt, None, dout, dqkv, _C, True, num_warps=1)
+            continue
         ctas, SL = BWD_CFG[n]
         N = 32 * n
         if N <= 128:
@@ -897,7 +943,7 @@ def _bwd_op(qkv: torch.Tensor, bias: torch.Tensor, cu_seqlens: torch.Tensor, sch
             _bwdn2_kernel[(nsm * ctas,)](*dqs, *dos, *ods, bias, ss, sl, cnt, lse, dqkv, dqkv, T, H=H_, D=D_, N=N, NA=_na(N),
                                          BUCKET=n, C=_C, SCALE=D_ ** -0.5, SL=SL, num_warps=4)
         else:
-            _bwdn_kernel[(nsm * ctas,)](*dqs, *dos, bias, cu_seqlens, perm, cnt, out, dout, lse, dqkv, T, H=H_, D=D_, N=N,
+            _bwdn_kernel[(nsm * ctas,)](*dqs, *dos, bias, ss, sl, cnt, out, dout, lse, dqkv, T, H=H_, D=D_, N=N,
                                         NA=_na(N), BUCKET=n, C=_C, SCALE=D_ ** -0.5, SL=SL, num_warps=4)
     if max_seqlen < 0 or max_seqlen > 32 * NB_:
         delta = torch.empty((H_, T), dtype=torch.float32, device=dev)
@@ -916,24 +962,27 @@ def _(qkv, bias, cu_seqlens, sched, cnt, out, lse, dout, max_seqlen):
 
 
 def _setup_context(ctx, inputs, output):
-    qkv, bias, cu_seqlens, max_seqlen = inputs
-    out, lse, sched, cnt = output
+    qkv, bias, cu_seqlens, sched, cnt, max_seqlen = inputs
+    out, lse = output
     ctx.save_for_backward(qkv, bias, cu_seqlens, sched, cnt, out, lse)
     ctx.max_seqlen = max_seqlen
-    ctx.mark_non_differentiable(lse, sched, cnt)
+    ctx.mark_non_differentiable(lse)
 
 
-def _backward(ctx, dout, dlse, dsched, dcnt):
+def _backward(ctx, dout, dlse):
     qkv, bias, cu_seqlens, sched, cnt, out, lse = ctx.saved_tensors
-    return _bwd_op(qkv, bias, cu_seqlens, sched, cnt, out, lse, dout, ctx.max_seqlen), None, None, None
+    return _bwd_op(qkv, bias, cu_seqlens, sched, cnt, out, lse, dout, ctx.max_seqlen), None, None, None, None, None
 
 
 _fwd_op.register_autograd(_backward, setup_context=_setup_context)
 
 
-def varlen_attention(qkv, bias, cu_seqlens, max_seqlen=None):
+def varlen_attention(qkv, bias, cu_seqlens, max_seqlen=None, schedule=None):
     """qkv [T,3,4,32] bf16, bias [T] fp32, cu_seqlens [B+1] int32 -> out [T,4,32] bf16.
     max_seqlen: python int upper bound on sequence length (None = unknown; enables the >256 fallback)."""
     assert qkv.dtype == torch.bfloat16 and qkv.shape[1:] == (3, H_, D_)
     ms = -1 if max_seqlen is None else int(max_seqlen)
-    return _fwd_op(qkv.contiguous(), bias.float().contiguous(), cu_seqlens.to(torch.int32).contiguous(), ms)[0]
+    cu = cu_seqlens.to(torch.int32).contiguous()
+    if schedule is None:
+        schedule = attention_schedule(cu)
+    return _fwd_op(qkv.contiguous(), bias.float().contiguous(), cu, *schedule, ms)[0]

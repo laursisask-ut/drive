@@ -56,6 +56,12 @@ import signal  # Aggressively exit on ctrl+c
 
 signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
 
+
+def _is_loss_outlier(magnitude, rolling_max, multiplier):
+    # A small rolling maximum can make ordinary losses look like spikes.
+    return magnitude >= 1.0 and rolling_max > 0 and magnitude > multiplier * rolling_max
+
+
 def require_cuda_advantage(device):
     if (torch.device(device).type != "cuda" or not torch.cuda.is_available()
             or not torch._C._dispatch_has_kernel_for_dispatch_key("pufferlib::compute_puff_advantage", "CUDA")):
@@ -712,7 +718,7 @@ class PuffeRL:
                 max_outlier = 5 if epoch > self.total_epochs * 0.1 else 20
                 policy_loss_max = max(self.policy_loss_history)
                 value_loss_max = max(self.value_loss_history)
-                if policy_loss_max > 0 and policy_loss_abs > max_outlier * policy_loss_max:
+                if _is_loss_outlier(policy_loss_abs, policy_loss_max, max_outlier):
                     print(
                         f"Skipping optimizer update at epoch {self.epoch}, minibatch {mb}: "
                         f"|policy_loss| {policy_loss_abs:.6g} > {max_outlier}x rolling max {policy_loss_max:.6g}",
@@ -720,7 +726,7 @@ class PuffeRL:
                     )
                     self.optimizer.zero_grad()
                     return advantages
-                if value_loss_max > 0 and value_loss_value > max_outlier * value_loss_max:
+                if _is_loss_outlier(value_loss_value, value_loss_max, max_outlier):
                     print(
                         f"Skipping optimizer update at epoch {self.epoch}, minibatch {mb}: "
                         f"value_loss {value_loss_value:.6g} > {max_outlier}x rolling max {value_loss_max:.6g}",

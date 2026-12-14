@@ -1,20 +1,25 @@
 """Packed, variable-length execution of Wayformer on B200 (exact w.r.t. the dense model).
 
-Each scene contains four ego tokens, 32 map latents, the real vehicles
-and at most one representative for identical vehicle padding tokens.
-The representative gets a log(multiplicity) bias in attention. Road
-padding is masked inside latent attention before the scene is packed.
-Attention runs over cu_seqlens boundaries. Layer norms and MLPs act
-on tokens independently. The scene has no positional encoding.
+Padding is *not* masked in the original model. A run of n identical padding
+tokens is instead represented once, adding log(n) to its key's attention score
+(a representative with n == 0 is dropped). Every scene keeps its four ego
+tokens, its real map and vehicle tokens and at most two padding
+representatives. Scenes are concatenated without padding; attention runs over
+cu_seqlens boundaries. Layer norms and MLPs act on tokens independently, so
+outputs and parameter gradients match the dense model up to rounding.
+
+Per scene the token order is: 4 ego tokens, `maps` map tokens, `vehicles`
+vehicle tokens, the map-padding representative (if maps < 200), then the
+vehicle-padding representative (if vehicles < 63). Attention is permutation
+equivariant and Wayformer has no positional encoding, so order is free.
 
 The decoder's single query attends to the encoded tokens. Its scores are
 linear in the (final-normed) tokens, q_h . (Wk_h e + bk_h) = e . u_h + const,
 and its values are linear too, so it is computed as softmax pooling of e
 followed by the value projection (see wayformer_pool.py).
 
-The dense PyTorch implementation lives in pufferlib/ocean/torch.py.
-The latent map kernel can run independently of scene packing, including
-eager and small-batch calls on B200.
+The dense PyTorch implementation in pufferlib/ocean/torch.py remains the
+reference and the fallback for other devices, dtypes and eager calls.
 """
 
 import functools
@@ -23,32 +28,34 @@ import torch
 from torch.nn import functional as F
 
 VEHICLES, MAPS = 63, 200
-LATENTS = 32
-MAX_TOKENS = 4 + LATENTS + VEHICLES
+MAX_TOKENS = 4 + MAPS + VEHICLES
 
 
 def prepare(observations, ego_dim):
     """Per-scene token counts and boundaries; info = (total tokens, padding holes)."""
     B = observations.size(0)
-    valid = observations[:, ego_dim : ego_dim + VEHICLES * 7].reshape(B, VEHICLES, 7).ne(0).any(-1)
-    vehicles = valid.sum(-1)
+    valid = observations[:, ego_dim : ego_dim + (VEHICLES + MAPS) * 7].reshape(B, VEHICLES + MAPS, 7).ne(0).any(-1)
+    vehicles = valid[:, :VEHICLES].sum(-1)
+    maps = valid[:, VEHICLES:].sum(-1)
     vehicle_positions = torch.arange(VEHICLES, device=observations.device)
-    # The embedding kernel expects the real vehicles to form a prefix.
-    holes = (valid & (vehicle_positions >= vehicles[:, None])).any()
-    n = 4 + LATENTS + vehicles + (vehicles < VEHICLES).long()
+    map_positions = torch.arange(MAPS, device=observations.device)
+    # Packing assumes valid tokens form a prefix; anything else uses the dense path.
+    holes = (valid[:, :VEHICLES] & (vehicle_positions >= vehicles[:, None])).any() | (
+        valid[:, VEHICLES:] & (map_positions >= maps[:, None])
+    ).any()
+    n = maps + vehicles + (maps < MAPS).long() + (vehicles < VEHICLES).long() + 4
     cu = F.pad(n.cumsum(0), (1, 0))
     info = torch.stack([cu[-1], holes.long()])
-    return cu.int(), vehicles, info
+    return cu.int(), maps, vehicles, info
 
 
-def packed_forward(model, observations, cu, vehicles, total):
+def packed_forward(model, observations, cu, maps, vehicles, total):
     from pufferlib.ocean.drive.wayformer_embed import embed
-    from pufferlib.ocean.drive.wayformer_map import latent_map_forward
     from pufferlib.ocean.drive.wayformer_mlp import fused_ln_mlp
     from pufferlib.ocean.drive.wayformer_pool import attn_pool
     from pufferlib.ocean.drive.wayformer_post import out_proj_residual
     from pufferlib.ocean.drive.wayformer_qkv import ln_qkv
-    from pufferlib.ocean.drive.wayformer_varlen_attention import varlen_attention
+    from pufferlib.ocean.drive.wayformer_varlen_attention import attention_schedule, varlen_attention
 
     encoder, decoder = model.encoder, model.decoder
     ego_dim = encoder.ego_dim
@@ -67,20 +74,25 @@ def packed_forward(model, observations, cu, vehicles, total):
         dim=1,
     )
     gamma, beta = encoder.reward_film(reward).chunk(2, dim=-1)
-    roads = observations[:, ego_dim + VEHICLES * 7 : ego_dim + (VEHICLES + MAPS) * 7].view(B, MAPS, 7)
-    prefix = torch.cat((ego_tokens, latent_map_forward(encoder.latent_map, roads)), dim=1)
-    # The embedding kernel projects vehicles with the bias in column 7.
-    vp = encoder.vehicle_proj[0]
-    weight = F.pad(torch.cat((vp.weight, vp.bias[:, None]), dim=1), (0, 24))
-    x, bias = embed(observations, cu, vehicles, weight, prefix, 1 + gamma, beta, total, ego_dim)
+    # Map (14 inputs) and vehicle (7 inputs) projections with their biases as
+    # indicator columns; the embedding kernel builds each token's input row.
+    map_projection, vehicle_projection = encoder.map_proj[0], encoder.vehicle_proj[0]
+    weight = torch.cat(
+        [map_projection.weight, vehicle_projection.weight, map_projection.bias[:, None], vehicle_projection.bias[:, None]],
+        dim=-1,
+    )
+    weight = F.pad(weight, (0, 32 - weight.size(1)))
+    x, bias = embed(observations, cu, maps, vehicles, weight, ego_tokens, 1 + gamma, beta, total, ego_dim)
 
+    # Both attention layers have exactly the same scene boundaries.
+    schedule = attention_schedule(cu)
     for block in encoder.blocks:
         attn = block.attn
         heads = attn.num_heads
         # LayerNorm and the q/k/v projection run as one kernel (affine folded into the weight).
         qkv, stream = ln_qkv(x, block.layer_norm1.weight, block.layer_norm1.bias, attn.in_proj_weight,
                              attn.in_proj_bias)
-        o = varlen_attention(qkv.reshape(total, 3, heads, width // heads), bias, cu, MAX_TOKENS)
+        o = varlen_attention(qkv.reshape(total, 3, heads, width // heads), bias, cu, MAX_TOKENS, schedule)
         x = out_proj_residual(x, o.reshape(total, width), attn.out_proj.weight, attn.out_proj.bias, stream)
         x = fused_ln_mlp(x, block.layer_norm2.weight, block.layer_norm2.bias, block.mlp[0].weight, block.mlp[0].bias,
                          block.mlp[2].weight, block.mlp[2].bias)
@@ -104,21 +116,21 @@ def packed_forward(model, observations, cu, vehicles, total):
     return decoder.decode_actions(decoder.final_norm(y).reshape(B, width))
 
 
-def _unpacked(model, observations):
-    return model._forward_unpacked(observations)
+def _dense(model, observations):
+    return model._forward_dense(observations)
 
 
 @functools.lru_cache(maxsize=1)
 def _compiled_functions():
     # These functions take the model explicitly: deepcopy and state_dict never
     # retain a compiled closure referring to a different model's parameters.
-    return torch.compile(prepare, dynamic=True), torch.compile(_unpacked, dynamic=True)
+    return torch.compile(prepare, dynamic=True), torch.compile(_dense, dynamic=True)
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_packed(mode):
-    def run(model, observations, cu, vehicles, total):
-        return packed_forward(model, observations, cu, vehicles, total)
+    def run(model, observations, cu, maps, vehicles, total):
+        return packed_forward(model, observations, cu, maps, vehicles, total)
 
     # Separate Dynamo caches per mode (training / rollout / anchor), so grad and
     # no-grad specializations never compete for one code object's cache.
@@ -132,7 +144,7 @@ def supported(model, observations):
     compute_dtype = (
         torch.get_autocast_dtype("cuda")
         if torch.is_autocast_enabled("cuda")
-        else model.encoder.vehicle_proj[0].weight.dtype
+        else model.encoder.map_proj[0].weight.dtype
     )
     blocks = [*model.encoder.blocks, *model.decoder.blocks]
     return (
@@ -156,13 +168,13 @@ def supported(model, observations):
 
 @torch.compiler.disable
 def compact_forward(model, observations):
-    prepare_fn, unpacked = _compiled_functions()
+    prepare_fn, dense = _compiled_functions()
     if not supported(model, observations):
-        return unpacked(model, observations)
-    cu, vehicles, info = prepare_fn(observations, model.encoder.ego_dim)
+        return dense(model, observations)
+    cu, maps, vehicles, info = prepare_fn(observations, model.encoder.ego_dim)
     # One host transfer provides the token count and validates the prefix layout.
     total, holes = info.tolist()
     if holes:
-        return unpacked(model, observations)
+        return dense(model, observations)
     mode = "training" if torch.is_grad_enabled() else ("rollout" if model.decoder.seed.requires_grad else "anchor")
-    return _compiled_packed(mode)(model, observations, cu, vehicles, total)
+    return _compiled_packed(mode)(model, observations, cu, maps, vehicles, total)

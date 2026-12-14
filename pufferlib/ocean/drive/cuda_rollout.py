@@ -118,10 +118,10 @@ class CudaDriveRollout:
             self.park_cpu = {w: cpu for w, cpu in enumerate(cores[:self.workers])}
         self.learner_cpus = os.sched_getaffinity(0)
         d, = self.single_observation_space.shape
-        self.slots = torch.empty((self.all_units, self.unit, d), device="cuda", dtype=torch.bfloat16)
-        self.inputs = torch.empty_like(self.slots[:self.batch_units])
+        self.inputs = torch.empty((self.batch_units, self.unit, d), device="cuda", dtype=torch.bfloat16)
+        self.indices = torch.empty((2, self.all_units), dtype=torch.int64, pin_memory=True)
+        self.aux = torch.empty((3, self.num_agents), dtype=torch.float32, pin_memory=True)
         self.staging = torch.empty((self.workers, self.n, d), device="cuda", dtype=torch.float32)
-        self.worker_slots = self.slots.view(self.workers, self.n, d)
         shapes = {"rewards": ((self.n,), np.float32), "terminals": ((self.n,), np.bool_),
                   "truncations": ((self.n,), np.bool_), "actions": ((self.n, *self.single_action_space.shape), np.int32)}
         self.host = {key: [] for key in shapes}
@@ -161,8 +161,6 @@ class CudaDriveRollout:
             if generation != self.generation[w]:
                 raise RuntimeError(f"Unexpected generation {generation} from Drive worker {w}")
             self.ready[w] = info
-            # The worker does not touch its staging rows again until it is sent the next actions.
-            self.worker_slots[w].copy_(self.staging[w])
 
     def _park(self, leaving=()):
         """Pin the learner thread to the core of the waiting worker that will be stepped last."""
@@ -185,14 +183,19 @@ class CudaDriveRollout:
             except OSError:
                 pass
 
-    def _take(self, generation, units):
+    def _take(self, end):
+        # Pending map regeneration on one worker must not stall the other maps.
+        # Workers remain in the same policy horizon and write their own time index.
+        available = sum(self.units_per_worker - self.offset[w] for w in range(self.workers)
+                        if self.generation[w] < end)
+        units = min(self.batch_units, available)
         while True:
-            workers = [w for w in self.ready if self.generation[w] == generation]
+            workers = [w for w in self.ready if self.generation[w] < end]
             if sum(self.units_per_worker - self.offset[w] for w in workers) >= units:
                 break
             self._receive(True)
-        # Finish a split worker first so it can start its next env.step.
-        workers.sort(key=lambda w: self.offset[w] == 0)
+        # Give lagging trajectories priority and finish any split workers first.
+        workers.sort(key=lambda w: (self.generation[w], self.offset[w] == 0))
         spans = []
         for w in workers:
             first = self.offset[w]
@@ -205,6 +208,8 @@ class CudaDriveRollout:
 
     @torch.no_grad()
     def collect(self, learner):
+        from pufferlib.ocean.drive.rollout_copy import copy_metadata, gather_observations
+
         profile, epoch = learner.profile, learner.epoch
         profile("eval", epoch)
         profile("env", epoch, nest=True)
@@ -215,38 +220,41 @@ class CudaDriveRollout:
         while position < total:
             profile("env", epoch)
             self._receive(False)
-            step, within_step = divmod(position, self.all_units)
-            count = min(self.batch_units, total - position)
-            first = min(count, self.all_units - within_step)
-            spans = self._take(start + step, first)
-            if first < count:
-                # With large batches the next generation may need these same workers' actions first.
-                if self.all_units < 2 * self.batch_units:
-                    count = first
-                else:
-                    spans.extend(self._take(start + step + 1, count - first))
+            spans = self._take(start + horizon)
+            count = sum(n for _, _, n in spans)
 
             profile("eval_copy", epoch)
             units = [w * self.units_per_worker + u for w, a, n in spans for u in range(a, a + n)]
             ticks = [self.generation[w] - start for w, _, n in spans for _ in range(n)]
-            idx = torch.tensor(units, device=self.slots.device)
-            tick = torch.tensor(ticks, device=self.slots.device)
+            # Reuse pinned host buffers. The action copy below fences them and
+            # the worker staging rows before either can be overwritten.
+            indices = self.indices[:, :count]
+            indices.numpy()[:] = (units, ticks)
+            host = self.aux[:, :count*self.unit]
+            for row, key in enumerate(("rewards", "terminals", "truncations")):
+                np.concatenate([self.host[key][w][a*self.unit:(a+n)*self.unit] for w, a, n in spans],
+                               out=host[row].numpy(), casting="safe")
+            (rewards, terminals, truncations), (idx, tick) = copy_metadata(host, indices, self.staging.device)
             inputs = self.inputs[:count]
-            torch.index_select(self.slots, 0, idx, out=inputs)
-            obs = inputs.flatten(0, 1)
-            aux = {}
-            for key in ("rewards", "terminals", "truncations"):
-                batch = np.concatenate([self.host[key][w][a*self.unit:(a+n)*self.unit] for w, a, n in spans])
-                aux[key] = torch.as_tensor(batch, device=self.slots.device)
+            gather_observations(self.staging, idx, tick, inputs, learner.observations)
+            # The first batch fills every slot. At the end of a horizon some
+            # workers finish early. Keep the input shape stable for Inductor
+            # and discard the old rows before drawing any actions. Wayformer
+            # is stateless and has no operations across scenes.
+            obs = self.inputs.flatten(0, 1)
 
             profile("eval_forward", epoch)
             with learner.amp_context():
-                logits, value = learner.policy_eval(obs, {"reward": aux["rewards"], "done": aux["terminals"]})
+                logits, value = learner.policy_eval(obs, {})
+                if count < self.batch_units:
+                    size = count * self.unit
+                    logits = tuple(head[:size] for head in logits)
+                    value = value[:size]
                 action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
 
             profile("eval_copy", epoch)
-            fields = dict(observations=obs, actions=action, values=value.flatten(), logprobs=logprob,
-                          rewards=aux["rewards"].clamp(-1, 1), terminals=aux["terminals"], truncations=aux["truncations"])
+            fields = dict(actions=action, values=value.flatten(), logprobs=logprob,
+                          rewards=rewards.clamp(-1, 1), terminals=terminals, truncations=truncations)
             for key, batch in fields.items():
                 store = getattr(learner, key)
                 tail = store.shape[2:]

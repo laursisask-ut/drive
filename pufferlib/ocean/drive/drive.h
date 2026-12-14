@@ -372,9 +372,22 @@ typedef struct {
     int road_idx;
 } RoadObservationSegment;
 
+// Positions and segment headings stay constant while the agent remains
+// in the same grid cell. Signal colours are still looked up every step.
+typedef struct {
+    float start[2], end[2], heading;
+    int type, road, segment;
+} RoadMetricSegment;
+
+typedef struct {
+    int key, count, capacity;
+    RoadMetricSegment* segments;
+} RoadMetricNeighborhood;
+
 typedef struct {
     int cell_key, count, capacity, has_signals;
     RoadObservationSegment* segments;
+    RoadMetricNeighborhood metrics;
 } RoadObservationNeighborhood;
 
 typedef struct {
@@ -2429,7 +2442,41 @@ float normalize_heading(float heading){
     return heading;
 }
 
-static void compute_road_metrics(Drive* env, int agent_idx) {
+static void load_road_metrics(Drive* env, Entity* agent, RoadMetricNeighborhood* view) {
+    int key = getGridIndex(env, agent->x, agent->y) + 1;
+    if (view->key == key) return;
+    GridMapEntity neighbors[MAX_ENTITIES_PER_CELL * 25];
+    int count = checkNeighbors(env, agent->x, agent->y, neighbors, MAX_ENTITIES_PER_CELL * 25, collision_offsets, 25);
+    if (view->capacity < count) {
+        int capacity = count + count / 4;
+        RoadMetricSegment* segments = realloc(view->segments, (size_t)capacity * sizeof(*segments));
+        if (!segments) RAISE_MEMORY_ERROR();
+        view->segments = segments;
+        view->capacity = capacity;
+    }
+    view->count = 0;
+    view->key = key;
+    // Preserve grid order for ties and the first road edge collision.
+    for (int i = 0; i < count; ++i) {
+        int road = neighbors[i].entity_idx, j = neighbors[i].geometry_idx;
+        if (road < 0) continue;
+        const StaticRoadEntity* e = &env->static_road_entities[road];
+        if (e->type != ROAD_LANE && e->type != ROAD_EDGE && e->type != TRAFFIC_LIGHT_STOP_LINE) continue;
+        RoadMetricSegment* seg = &view->segments[view->count++];
+        seg->type = e->type;
+        seg->road = road;
+        seg->segment = j;
+        if (e->type == TRAFFIC_LIGHT_STOP_LINE) continue;
+        seg->start[0] = e->traj_x[j];
+        seg->start[1] = e->traj_y[j];
+        seg->end[0] = e->traj_x[j+1];
+        seg->end[1] = e->traj_y[j+1];
+        if (e->type == ROAD_LANE)
+            seg->heading = atan2f(seg->end[1] - seg->start[1], seg->end[0] - seg->start[0]);
+    }
+}
+
+static void compute_road_metrics_cached(Drive* env, int agent_idx, RoadMetricNeighborhood* view) {
     Entity* agent = &env->entities[agent_idx];
 
     reset_agent_metrics(env, agent_idx);
@@ -2466,13 +2513,20 @@ static void compute_road_metrics(Drive* env, int agent_idx) {
         corners[i][1] = agent->y + (offsets[i][0]*half_length*sin_heading + offsets[i][1]*half_width*cos_heading);
     }
 
-    GridMapEntity entity_list[MAX_ENTITIES_PER_CELL*25];  // Array big enough for all neighboring cells
-    int list_size = checkNeighbors(env, agent->x, agent->y, entity_list, MAX_ENTITIES_PER_CELL*25, collision_offsets, 25);
-    for (int i = 0; i < list_size ; i++) {
-        if(entity_list[i].entity_idx == -1) continue;
-        const StaticRoadEntity* entity = &env->static_road_entities[entity_list[i].entity_idx];
-
-        if (env->traffic_lights_enabled && entity->type == TRAFFIC_LIGHT_STOP_LINE && road_traffic_light_color(env, entity) == TRAFFIC_LIGHT_RED) {
+    float min_x = corners[0][0], max_x = min_x, min_y = corners[0][1], max_y = min_y;
+    for (int k = 1; k < 4; ++k) {
+        if (corners[k][0] < min_x) min_x = corners[k][0];
+        if (corners[k][0] > max_x) max_x = corners[k][0];
+        if (corners[k][1] < min_y) min_y = corners[k][1];
+        if (corners[k][1] > max_y) max_y = corners[k][1];
+    }
+    load_road_metrics(env, agent, view);
+    for (int i = 0; i < view->count; ++i) {
+        RoadMetricSegment* seg = &view->segments[i];
+        const StaticRoadEntity* entity = &env->static_road_entities[seg->road];
+        float* start = seg->start;
+        float* end = seg->end;
+        if (seg->type == TRAFFIC_LIGHT_STOP_LINE && env->traffic_lights_enabled && road_traffic_light_color(env, entity) == TRAFFIC_LIGHT_RED) {
             // Test entry into the whole line, regardless of its previous color.
             if (stop_line_overlaps_vehicle(entity, agent, agent->x, agent->y, cos_heading, sin_heading) &&
                 !stop_line_overlaps_vehicle(entity, agent, agent->prev_x, agent->prev_y,
@@ -2482,10 +2536,11 @@ static void compute_road_metrics(Drive* env, int agent_idx) {
         }
 
         // Check for offroad collision with road edges
-        if(entity->type == ROAD_EDGE && collided != OFFROAD) {
-            int geometry_idx = entity_list[i].geometry_idx;
-            float start[2] = {entity->traj_x[geometry_idx], entity->traj_y[geometry_idx]};
-            float end[2] = {entity->traj_x[geometry_idx + 1], entity->traj_y[geometry_idx + 1]};
+        if (seg->type == ROAD_EDGE) {
+            // Reject segments disjoint from all four edges before doing intersections.
+            if ((start[0] < min_x && end[0] < min_x) || (start[0] > max_x && end[0] > max_x) ||
+                (start[1] < min_y && end[1] < min_y) || (start[1] > max_y && end[1] > max_y)) continue;
+            int geometry_idx = seg->segment;
             for (int k = 0; k < 4; k++) { // Check each edge of the bounding box
                 int next = (k + 1) % 4;
                 if (check_line_intersection(corners[k], corners[next], start, end)) {
@@ -2530,15 +2585,10 @@ static void compute_road_metrics(Drive* env, int agent_idx) {
         if (collided == OFFROAD) break;
 
         // Find closest point on the road centerline to the agent
-        if(entity->type == ROAD_LANE) {
-            int entity_idx = entity_list[i].entity_idx;
-            int geometry_idx = entity_list[i].geometry_idx;
-
-            float start[2] = {entity->traj_x[geometry_idx], entity->traj_y[geometry_idx]};
-            float end[2] = {entity->traj_x[geometry_idx + 1], entity->traj_y[geometry_idx + 1]};
-
+        if (seg->type == ROAD_LANE) {
             float dist = point_to_segment_distance_2d(agent->x, agent->y, start[0], start[1], end[0], end[1]);
-            float heading_diff = fabsf(atan2f(end[1]-start[1], end[0]-start[0]) - agent->heading);
+            if (dist >= min_distance) continue;
+            float heading_diff = fabsf(seg->heading - agent->heading);
 
             // Normalize heading difference to [0, pi]
             if (heading_diff > M_PI) heading_diff = 2.0f * M_PI - heading_diff;
@@ -2548,8 +2598,8 @@ static void compute_road_metrics(Drive* env, int agent_idx) {
 
             if (dist < min_distance) {
                 min_distance = dist;
-                closest_lane_entity_idx = entity_idx;
-                closest_lane_geometry_idx = geometry_idx;
+                closest_lane_entity_idx = seg->road;
+                closest_lane_geometry_idx = seg->segment;
             }
         }
     }
@@ -2569,6 +2619,16 @@ static void compute_road_metrics(Drive* env, int agent_idx) {
     }
 
     agent->collision_state = collided;
+}
+
+static void compute_road_metrics(Drive* env, int agent_idx, int slot) {
+    if (slot >= 0 && env->observation_neighborhoods) {
+        compute_road_metrics_cached(env, agent_idx, &env->observation_neighborhoods[slot].metrics);
+    } else {
+        RoadMetricNeighborhood scratch = {0};
+        compute_road_metrics_cached(env, agent_idx, &scratch);
+        free(scratch.segments);
+    }
 }
 
 int valid_active_agent(Drive* env, int agent_idx){
@@ -3196,7 +3256,10 @@ static void saveReplayToFile(Drive* env) {
 
 void c_close(Drive* env){
     if (env->observation_neighborhoods) {
-        for (int i = 0; i < env->active_agent_count; i++) free(env->observation_neighborhoods[i].segments);
+        for (int i = 0; i < env->active_agent_count; i++) {
+            free(env->observation_neighborhoods[i].metrics.segments);
+            free(env->observation_neighborhoods[i].segments);
+        }
         free(env->observation_neighborhoods);
     }
     free_priority_tracker(env);
@@ -3846,7 +3909,7 @@ void collision_check(Drive* env, int agent_idx, const ActorObservationPartners* 
 
 // Standalone metric queries use the same rules as reset and step.
 void compute_agent_metrics(Drive* env, int agent_idx) {
-    compute_road_metrics(env, agent_idx);
+    compute_road_metrics(env, agent_idx, -1);
     if (env->num_controllable_agents <= 1) return;
     for (int slot = 0; slot < env->active_agent_count; slot++) {
         if (env->active_agent_indices[slot] != agent_idx) continue;
@@ -4522,7 +4585,7 @@ void c_reset(Drive* env){
             set_route_goal(env, e);
         }
 
-        compute_road_metrics(env, agent_idx);
+        compute_road_metrics(env, agent_idx, x);
     }
 
     ActorObservationGrid actor_grid = {0};
@@ -4641,7 +4704,7 @@ void c_step(Drive* env){
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
         previous_collisions[i] = env->entities[agent_idx].collision_state;
-        compute_road_metrics(env, agent_idx);
+        compute_road_metrics(env, agent_idx, i);
     }
     ActorObservationGrid actor_grid = {0};
     build_actor_observation_grid(env, &actor_grid);
