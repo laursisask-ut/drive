@@ -129,6 +129,33 @@ def _wayformer_attention(attn, query, key_value=None, *, key_bias=None):
     return F.linear(output, attn.out_proj.weight, attn.out_proj.bias)
 
 
+class LatentMap(nn.Module):
+    """Learned map queries. Keep the parameters and PyTorch reference together."""
+
+    def __init__(self, hidden_dim=128):
+        super().__init__()
+        self.queries = nn.Parameter(torch.randn(1, 32, 64) * 0.02)
+        self.attention = nn.MultiheadAttention(64, num_heads=2, kdim=14, vdim=14, batch_first=True)
+        self.mlp = nn.Sequential(nn.Linear(64, 256), nn.ReLU(), nn.Linear(256, hidden_dim))
+
+    def forward(self, roads):
+        # The rest of the scene may be unpacked (e.g. small batches or holes).
+        if roads.is_cuda and not roads.requires_grad:
+            from pufferlib.ocean.drive.wayformer_map import latent_map_forward, supported
+
+            if supported(self, roads):
+                return latent_map_forward(self, roads)
+        return self._forward_dense(roads)
+
+    def _forward_dense(self, roads):
+        padding = roads.eq(0).all(-1)
+        categories = F.one_hot(roads[..., 6].long(), num_classes=8).to(roads.dtype)
+        features = torch.cat((roads[..., :6], categories), dim=-1)
+        queries = self.queries.expand(len(roads), -1, -1)
+        tokens, _ = self.attention(queries, features, features, key_padding_mask=padding, need_weights=False)
+        return self.mlp(tokens)
+
+
 class SceneEncoderBlock(torch.nn.Module):
     def __init__(self, hidden_dim=256):
         super().__init__()
@@ -161,10 +188,7 @@ class SceneEncoder(torch.nn.Module):
         self.goal_indices = [goal, goal + 1, goal + 4, goal + 5]
         self.next_goal_indices = [goal + 2, goal + 3, goal + 4, goal + 5]
         self.reward_pref_indices = [0, 1, *range(3, 10), 2]
-        self.map_proj = torch.nn.Sequential(
-            torch.nn.Linear(14, hidden_dim),
-            torch.nn.ReLU()
-        )
+        self.latent_map = LatentMap(hidden_dim)
         self.vehicle_proj = torch.nn.Sequential(
             torch.nn.Linear(7, hidden_dim),
             torch.nn.ReLU()
@@ -193,7 +217,7 @@ class SceneEncoder(torch.nn.Module):
         self.blocks = torch.nn.ModuleList([SceneEncoderBlock(hidden_dim=hidden_dim) for _ in range(num_blocks)])
         self.final_norm = torch.nn.LayerNorm(hidden_dim, elementwise_affine=False)
 
-    def forward(self, observations):
+    def forward(self, observations, *, reference=False):
         B = observations.size(0)
         V = 63
         M = 200
@@ -206,12 +230,7 @@ class SceneEncoder(torch.nn.Module):
         vehicle_data = observations[:, ego_dim : ego_dim + partner_dim].view(-1, V, 7)
         road_obs = observations[:, ego_dim + partner_dim : ego_dim + partner_dim + road_dim].view(-1, M, 7)
 
-        road_continuous = road_obs[:, :, :6]
-        road_categorical = road_obs[:, :, 6]
-        road_onehot = F.one_hot(road_categorical.long(), num_classes=8)
-        map_data = torch.cat([road_continuous, road_onehot], dim=2)
-
-        map_tokens = self.map_proj(map_data.view(B * M, -1)).view(B, M, -1)
+        map_tokens = self.latent_map._forward_dense(road_obs) if reference else self.latent_map(road_obs)
         vehicle_tokens = self.vehicle_proj(vehicle_data.reshape(B * V, -1)).view(B, V, -1)
         ego_state_token = self.ego_state_proj(ego_data[:, self.ego_state_indices]).view(B, 1, -1)
         goal_token = self.goal_proj(ego_data[:, self.goal_indices]).view(B, 1, -1)
@@ -293,12 +312,14 @@ class Wayformer(torch.nn.Module):
                 and x.is_cuda and x.size(0) >= 256 and not x.requires_grad):
             from pufferlib.ocean.drive.wayformer import compact_forward
             return compact_forward(self, x)
-        return self._forward_dense(x)
+        return self._forward_unpacked(x)
+
+    def _forward_unpacked(self, x):
+        return self.decoder(self.encoder(x))
 
     def _forward_dense(self, x):
-        x = self.encoder(x)
-        x = self.decoder(x)
-        return x
+        """Pure PyTorch reference, even on B200 with autocast enabled."""
+        return self.decoder(self.encoder(x, reference=True))
 
     def forward_eval(self, observations, state=None):
         return self(observations)
