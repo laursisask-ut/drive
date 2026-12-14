@@ -88,6 +88,9 @@ struct Entity {
     float speed_limit_coefficient;
     float lane_center_bias;
     float object_detection_distance; // Actor visibility radius in meters; zero defaults to 50 m.
+    // Midpoint radii in meters. Zero keeps the entire grid neighborhood visible.
+    float road_edge_detection_distance;
+    float centerline_detection_distance;
     int observation_errors_enabled;
     float hide_other_vehicles_fraction; // Zero disables intermittent actor hiding.
     float friction_coefficient;

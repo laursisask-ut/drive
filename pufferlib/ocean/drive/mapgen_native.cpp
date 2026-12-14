@@ -442,8 +442,9 @@ static void place_obstacles(Entity* data, const Geometry& g, Occupancy& occupied
     }
 }
 
-static void sample_parameters(Entity& e, double speed, Random& rng) {
-    e.max_speed = speed * (1 + rng.uniform(-0.1, 0.1)) / 3.6;
+static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
+    e.max_speed = std::get<1>(profile) * (1 + rng.uniform(-0.1, 0.1)) / 3.6;
+    e.reverse_enabled = rng.unit() < std::get<3>(profile);
     e.lane_center_reward_coefficient = rng.unit() < 0.5 ? rng.uniform(5e-5, 5e-4) : rng.uniform(5e-4, 5e-3);
     e.comfort_reward_coefficient = rng.unit() < 0.5 ? rng.uniform(1e-4, 1e-3) : rng.uniform(1e-3, 1e-2);
     e.lane_align_reward_coefficient = rng.unit() < 0.5 ? rng.uniform(5e-5, 5e-3) : rng.uniform(5e-3, 5e-2);
@@ -457,6 +458,8 @@ static void sample_parameters(Entity& e, double speed, Random& rng) {
     e.goal_radius = rng.uniform(0.5, 3);
     e.goal_speed = rng.uniform(0, MAX_GOAL_SPEED);
     e.object_detection_distance = rng.uniform(40, 60);
+    e.road_edge_detection_distance = rng.uniform(25, 50);
+    e.centerline_detection_distance = rng.uniform(40, 50);
     e.observation_errors_enabled = rng.unit() < 0.25;
     e.hide_other_vehicles_fraction = rng.uniform(0.01, 0.04);
     e.friction_coefficient = rng.uniform(0.7, 1.3);
@@ -497,10 +500,7 @@ static py::tuple generate(const Geometry& g, py::tuple roads, py::object rng_mod
     place_pedestrians(walkers + waiting, g, occupied, rng, pool, pedestrians - waiting, scooters, pedestrian_sizes);
     place_obstacles(actors.data + drivers + parked + pedestrians, g, occupied, rng, obstacles);
     for (int i = 0; i < drivers; ++i)
-        sample_parameters(actors.data[i], std::get<1>(moving_profiles.first[selected[i]]), rng);
-    // Draw last so a given seed preserves the map's placements and vehicle parameters.
-    for (int i = 0; i < drivers; ++i)
-        actors.data[i].reverse_enabled = rng.unit() < std::get<3>(moving_profiles.first[selected[i]]);
+        sample_parameters(actors.data[i], moving_profiles.first[selected[i]], rng);
     auto result = py::make_tuple(total, roads[0], reinterpret_cast<uintptr_t>(actors.data), roads[1], roads[2]);
     actors.data = nullptr;  // Caller now owns the actor allocation and every channel.
     return result;

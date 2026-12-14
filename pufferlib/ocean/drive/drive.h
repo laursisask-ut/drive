@@ -1684,8 +1684,8 @@ static void index_lane_neighborhoods(GridMap* grid) {
     grid->lane_offsets = offsets;
 }
 
-// A single immutable list serves every observer entering the same cell. Only index
-// populated cells and their one-cell halo, which includes the usual driving area.
+// Cache the complete spiral. A different subset can pass the visibility filters
+// for each observer, so the 200-token limit applies only when writing a row.
 static void index_road_neighborhoods(Drive* env) {
     GridMap* grid = env->grid_map;
     int cols = grid->grid_cols, rows = grid->grid_rows, cells = cols * rows;
@@ -1712,7 +1712,6 @@ static void index_road_neighborhoods(Drive* env) {
                 continue;
             int base = grid->observation_offsets[cell];
             size_t begin = count;
-            int guaranteed = 0;
             for (int j = 0; j < grid->vision_range * grid->vision_range; j++) {
                 int x = cx + env->neighbor_offsets[2 * j], y = cy + env->neighbor_offsets[2 * j + 1];
                 if ((unsigned)x >= (unsigned)cols || (unsigned)y >= (unsigned)rows)
@@ -1736,12 +1735,7 @@ static void index_road_neighborhoods(Drive* env) {
                         goto next_center;
                     }
                     indices[count++] = (int16_t)delta;
-                    if (grid->observation_segments[k].type_feature != TRAFFIC_LIGHT_STOP_LINE - 4.0f &&
-                        ++guaranteed == MAX_ROAD_SEGMENT_OBSERVATIONS)
-                        break;
                 }
-                if (guaranteed == MAX_ROAD_SEGMENT_OBSERVATIONS)
-                    break;
             }
         next_center:;
         }
@@ -4040,7 +4034,6 @@ static void fill_road_observation_neighborhood(const Drive* env, int cell, RoadO
         view->count = count;
         return;
     }
-    int guaranteed = 0;
     for (int j = 0; j < grid->vision_range * grid->vision_range; j++) {
         int x = cx + env->neighbor_offsets[2*j], y = cy + env->neighbor_offsets[2*j + 1];
         if ((unsigned)x >= (unsigned)grid->grid_cols || (unsigned)y >= (unsigned)grid->grid_rows) continue;
@@ -4059,10 +4052,7 @@ static void fill_road_observation_neighborhood(const Drive* env, int cell, RoadO
             }
             RoadObservationSegment segment = grid->observation_segments[k];
             view->segments[view->count++] = segment;
-            if (segment.type_feature == TRAFFIC_LIGHT_STOP_LINE - 4.0f)
-                view->has_signals = 1;
-            else if (++guaranteed == MAX_ROAD_SEGMENT_OBSERVATIONS)
-                return;
+            view->has_signals |= segment.type_feature == TRAFFIC_LIGHT_STOP_LINE - 4.0f;
         }
     }
 }
@@ -4116,27 +4106,45 @@ static void write_static_roads(const RoadObservationSegment* segments, int count
         write_road_segment(ego, &segments[i], segments[i].attribute, segments[i].type_feature, obs + 7 * i);
 }
 
+// Only edges and lane centerlines have a radial cutoff. Evaluate it at the
+// current pose, even when the cached cell has not changed since the last step.
+static inline int road_segment_in_range(const RoadObservationSegment* seg, const Entity* ego) {
+    float radius;
+    if (seg->type_feature == ROAD_EDGE - 4.0f)
+        radius = ego->road_edge_detection_distance;
+    else if (seg->type_feature == ROAD_LANE - 4.0f)
+        radius = ego->centerline_detection_distance;
+    else
+        return 1;
+    if (radius <= 0.0f) return 1;
+    float dx = seg->mid_x - ego->x, dy = seg->mid_y - ego->y;
+    return dx * dx + dy * dy < radius * radius;
+}
+
 static int write_road_observations(Drive* env, const Entity* ego, RoadObservationNeighborhood* view, float* obs) {
     int cell = getGridIndex(env, ego->x, ego->y);
     if (cell < 0) return 0;
     if (view->cell_key != cell + 1)
         fill_road_observation_neighborhood(env, cell, view);
-    if (!view->has_signals) {
-        write_static_roads(view->segments, view->count, ego, obs);
-        return view->count;
+    if (!view->has_signals && ego->road_edge_detection_distance <= 0 && ego->centerline_detection_distance <= 0) {
+        int count = view->count < MAX_ROAD_SEGMENT_OBSERVATIONS ? view->count : MAX_ROAD_SEGMENT_OBSERVATIONS;
+        write_static_roads(view->segments, count, ego, obs);
+        return count;
     }
     int count = 0;
     for (int i = 0; i < view->count && count < MAX_ROAD_SEGMENT_OBSERVATIONS;) {
         int first = i;
         while (i < view->count && i - first < MAX_ROAD_SEGMENT_OBSERVATIONS - count &&
-               view->segments[i].type_feature != TRAFFIC_LIGHT_STOP_LINE - 4.0f)
+               view->segments[i].type_feature != TRAFFIC_LIGHT_STOP_LINE - 4.0f &&
+               road_segment_in_range(&view->segments[i], ego))
             i++;
         if (i != first) {
             write_static_roads(view->segments + first, i - first, ego, obs + 7 * count);
             count += i - first;
-            continue;
         }
+        if (i == view->count || count == MAX_ROAD_SEGMENT_OBSERVATIONS) break;
         const RoadObservationSegment* seg = &view->segments[i++];
+        if (seg->type_feature != TRAFFIC_LIGHT_STOP_LINE - 4.0f) continue;
         const StaticRoadEntity* road = &env->static_road_entities[seg->road_idx];
         int color = road_traffic_light_color(env, road);
         if (color == TRAFFIC_LIGHT_OFF && road->traffic_light_off_type == NONE)

@@ -123,6 +123,8 @@ class Entity(Structure):
         ("speed_limit_coefficient", c_float),
         ("lane_center_bias", c_float),
         ("object_detection_distance", c_float),
+        ("road_edge_detection_distance", c_float),
+        ("centerline_detection_distance", c_float),
         ("observation_errors_enabled", c_int),
         ("hide_other_vehicles_fraction", c_float),
         ("friction_coefficient", c_float),
