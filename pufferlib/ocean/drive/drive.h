@@ -1125,9 +1125,9 @@ Entity* load_map_binary(const char* filename, Drive* env) {
 
             // Reasonable defaults, needed for validation runs
             e->max_speed = 55/3.6f;
-            e->lane_center_reward_coefficient = 5e-3;
+            e->lane_center_reward_coefficient = 2.5e-3;
             e->comfort_reward_coefficient = 0.01f;
-            e->lane_align_reward_coefficient = 5e-2f;
+            e->lane_align_reward_coefficient = 2.5e-2f;
             e->collision_reward_coefficient = 1.0f;
             e->safety_reward_coefficient = 1.0f;
             e->offroad_reward_coefficient = 1.0f;
@@ -4553,7 +4553,6 @@ void c_reset(Drive* env){
     set_start_position(env);
     init_traffic_lights(env);
     record_replay_trajectories(env);
-    update_priority_tracker(env, 1, NULL);
     for(int x = 0;x<env->active_agent_count; x++){
         env->logs[x] = (Log){0};
         int agent_idx = env->active_agent_indices[x];
@@ -4592,6 +4591,7 @@ void c_reset(Drive* env){
     build_actor_observation_grid(env, &actor_grid);
     for (int i = 0; i < env->active_agent_count; i++)
         collision_check(env, env->active_agent_indices[i], visible_observation_actors(env, &actor_grid, i));
+    update_priority_tracker(env, 1, &actor_grid);
     compute_observations(env, &actor_grid);
     free_actor_observation_grid(&actor_grid);
 }

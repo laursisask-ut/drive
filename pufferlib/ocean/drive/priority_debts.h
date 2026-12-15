@@ -99,7 +99,7 @@ static void priority_record_movement(const PriorityShape* shape, const Entity* c
     if (priority_routes_conflict(&movement, &debt->driven[1-side], half_widths)) debt->crossed = 1;
 }
 
-static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt) {
+static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt, ActorObservationGrid* grid) {
     PriorityAreaState* area = &env->priority_tracker->areas[idx];
     const PriorityShape* shape = &priority_shapes[idx];
     PriorityVisit* ego = priority_find_visit(area, debt->debtor);
@@ -108,6 +108,8 @@ static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt) {
     const Entity* blocker = &env->entities[debt->blocker];
     if (!ego || ego->charged_scale >= 1.0f || ego->exited < 0 ||
         !blocker->active_agent || !priority_valid_vehicle(blocker)) return 0;
+    const PriorityOverlap* overlap = priority_find_overlap(area, debt->debtor, debt->blocker);
+    if (overlap && overlap->status == PRIORITY_EXEMPT) return 0;
     double at = fmin(ego->exited, 1);
     Entity blocker_pose = priority_pose_at(blocker, at);
     if (!priority_debt_precedes(shape, ego, other, &blocker_pose, at)) return 0;
@@ -127,7 +129,11 @@ static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt) {
         }
     }
     if (isinf(ego->exited)) return 1;
-    if (!priority_before_stop_line(env, ego, car)) priority_raise_visit_penalty(env, ego, 1.0f);
+    if (priority_before_stop_line(env, ego, car)) return 0;
+
+    const ActorObservationPartners* partners = visible_observation_actors(env, grid, ego->slot);
+    if (priority_visible(car, partners, debt->blocker, env->timestep))
+        priority_raise_visit_penalty(env, ego, 1.0f);
     return 0;
 }
 
