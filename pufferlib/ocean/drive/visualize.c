@@ -453,7 +453,7 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
         e->lane_align_reward_coefficient = 3e-2f;
         e->collision_reward_coefficient = 1.0f;
         e->safety_reward_coefficient = 1.0f;
-        e->priority_violation_reward_coefficient = 0.5f;
+        e->priority_violation_reward_coefficient = 1.0f;
         e->offroad_reward_coefficient = 1.0f;
         e->stop_line_reward_coefficient = 1.0f;
         e->lane_center_bias = 0.0f;
