@@ -58,7 +58,7 @@
 #define NOOP 0
 #define REVERSE_ENGAGE_STEPS 3
 #define MAX_REVERSE_SPEED (5.0f / 3.6f)
-#define REVERSE_REWARD (-0.001f)
+#define REVERSE_REWARD (-0.0005f)
 
 // Dynamics Models
 #define CLASSIC 0
