@@ -370,8 +370,6 @@ static int my_init(Env* env, PyObject* args, PyObject* kwargs) {
     env->dynamics_model = conf.dynamics_model;
     env->reward_vehicle_collision = conf.reward_vehicle_collision;
     env->reward_offroad_collision = conf.reward_offroad_collision;
-    env->reward_goal = conf.reward_goal;
-    env->reward_goal_post_respawn = conf.reward_goal_post_respawn;
     env->reward_ade = conf.reward_ade;
     env->goal_radius = conf.goal_radius;
     env->scenario_length = conf.scenario_length;

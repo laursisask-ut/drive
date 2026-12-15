@@ -453,7 +453,7 @@ static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
     e.offroad_reward_coefficient = rng.unit();
     e.stop_line_reward_coefficient = rng.unit();
     e.priority_violation_reward_coefficient = rng.uniform(0.2, 1.0);
-    e.speed_limit_coefficient = rng.uniform(0, 2e-3);
+    e.speed_limit_coefficient = rng.uniform(0, 1e-3);
     e.lane_center_bias = rng.uniform(-0.3, 0.3);
     e.goal_radius = rng.uniform(0.5, 3);
     e.goal_speed = rng.uniform(0, MAX_GOAL_SPEED);

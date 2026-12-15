@@ -21,12 +21,10 @@ typedef enum { PRIORITY_CORRIDOR, PRIORITY_EXIT_ORDER, PRIORITY_LEFT_TURN_CORRID
 #define PRIORITY_FULL_PENALTY_SECONDS 1.0
 #define PRIORITY_MIN_LOOKAHEAD_METERS 5.0
 #define PRIORITY_STOPPED_CORRIDOR_SCALE 0.25f
-#define PRIORITY_REVEAL_SPEED_LIMIT (10.0f / 3.6f) // m/s
 
 typedef struct {
     int actor, slot, gate, role;
     float charged_scale; // Largest fraction of the coefficient charged during this junction visit.
-    int waiting_at_stop_line; // Recheck a suppressed overlap before projecting other vehicles again.
     double entered, exited; // Fractions of this step. A continuing visit entered before zero.
     int on_ring, joined_ring; // First circulating tick during this visit, or INT_MAX.
 } PriorityVisit;
@@ -57,7 +55,7 @@ typedef struct {
 } PriorityDebt;
 typedef struct {
     int debtor, blocker, step;
-    enum { PRIORITY_UNSEEN, PRIORITY_CHARGEABLE, PRIORITY_EXEMPT } status;
+    bool visible_at_entry;
 } PriorityOverlap;
 typedef struct {
     PriorityVisit* visits;
@@ -502,23 +500,19 @@ static PriorityOverlap* priority_find_overlap(PriorityAreaState* area, int debto
     return NULL;
 }
 
-// Decide once, on the first visible step of a continuous overlap. Entering a
-// visible corridor (including on the reveal step) never earns an exemption.
-static int priority_chargeable_overlap(Drive* env, PriorityAreaState* area, int debtor, int blocker, int visible) {
+// Remember the first step of each continuous overlap, even for unseen cars.
+// Leaving the corridor clears this decision before the next entry.
+static const PriorityOverlap* priority_record_overlap(PriorityAreaState* area, int debtor, int blocker,
+                                                      int step, bool visible) {
     PriorityOverlap* overlap = priority_find_overlap(area, debtor, blocker);
     if (!overlap) {
         if (area->overlap_count == area->overlap_capacity)
             area->overlaps = priority_grow(area->overlaps, &area->overlap_capacity, sizeof(*area->overlaps));
         overlap = &area->overlaps[area->overlap_count++];
-        *overlap = (PriorityOverlap){.debtor=debtor, .blocker=blocker,
-            .status=visible ? PRIORITY_CHARGEABLE : PRIORITY_UNSEEN};
-    } else if (visible && overlap->status == PRIORITY_UNSEEN) {
-        const Entity* ego = &env->entities[debtor];
-        overlap->status = hypotf(ego->vx, ego->vy) <= PRIORITY_REVEAL_SPEED_LIMIT
-            ? PRIORITY_EXEMPT : PRIORITY_CHARGEABLE;
+        *overlap = (PriorityOverlap){.debtor=debtor, .blocker=blocker, .visible_at_entry=visible};
     }
-    overlap->step = env->timestep;
-    return visible && overlap->status == PRIORITY_CHARGEABLE;
+    overlap->step = step;
+    return overlap;
 }
 
 static void priority_check_overlaps(Drive* env, int idx, ActorObservationGrid* grid, double max_reach, int reset) {
@@ -526,16 +520,11 @@ static void priority_check_overlaps(Drive* env, int idx, ActorObservationGrid* g
     unsigned char* blockers = env->priority_tracker->corridor_blockers;
     for (int i = 0; i < area->count; i++) {
         PriorityVisit* visit = &area->visits[i];
-        // A reveal on the exit step can still cancel an outstanding debt.
-        if (visit->exited < 0 || (isfinite(visit->exited) && !area->overlap_count)) continue;
+        if (isfinite(visit->exited)) continue;
         if (!priority_checks_corridor(env, &priority_shapes[idx], visit)) continue;
         if (visit->charged_scale >= 1.0f && !blockers) continue;
         const Entity* ego = &env->entities[visit->actor];
-        int checked_stop_line = visit->waiting_at_stop_line;
-        if (checked_stop_line) {
-            visit->waiting_at_stop_line = priority_before_stop_line(env, visit, ego);
-            if (visit->waiting_at_stop_line) continue;
-        }
+        int before_stop_line = -1;
         const ActorObservationPartners* partners = visible_observation_actors(env, grid, visit->slot);
         // Include corridors that reach ego from outside its observation radius.
         int candidates[MAX_AGENTS];
@@ -551,16 +540,14 @@ static void priority_check_overlaps(Drive* env, int idx, ActorObservationGrid* g
             if (physical && isfinite(physical->exited)) physical = NULL;
             double seconds;
             if (!priority_blocks_path(env, &priority_shapes[idx], visit, other, physical, &seconds)) continue;
-            if (!checked_stop_line) {
-                checked_stop_line = 1;
-                visit->waiting_at_stop_line = priority_before_stop_line(env, visit, ego);
-                if (visit->waiting_at_stop_line) break;
-            }
-            int visible = priority_visible(ego, partners, actor, env->timestep);
-            int chargeable = priority_chargeable_overlap(env, area, visit->actor, actor, visible);
-            if (reset || isfinite(visit->exited)) continue;
-            if (visible && blockers) blockers[actor] = 1;
-            if (!chargeable) continue;
+            bool visible = priority_visible(ego, partners, actor, env->timestep);
+            const PriorityOverlap* overlap = priority_record_overlap(area, visit->actor, actor, env->timestep, visible);
+            // Waiting before the line suppresses penalties without restarting the overlap.
+            if (reset || !visible) continue;
+            if (before_stop_line < 0) before_stop_line = priority_before_stop_line(env, visit, ego);
+            if (before_stop_line) continue;
+            if (blockers) blockers[actor] = 1;
+            if (!overlap->visible_at_entry) continue;
             // A stopped car's projected corridor has an infinite ETA until the bodies touch.
             float scale = isinf(seconds) ? PRIORITY_STOPPED_CORRIDOR_SCALE : priority_corridor_scale(seconds);
             max_scale = fmaxf(max_scale, scale);
@@ -582,19 +569,13 @@ static void update_priority_tracker(Drive* env, int reset, ActorObservationGrid*
             for (int d = 0; d < area->debt_count; d++) priority_free_debt(&area->debts[d]);
             area->count = area->debt_count = area->overlap_count = 0;
         }
-        double max_approach = 0, max_corridor_reach = 0;
+        double max_corridor_reach = 0;
         for (int slot = 0; slot < env->active_agent_count; slot++) {
             const Entity* car = &env->entities[env->active_agent_indices[slot]];
             if (!priority_valid_vehicle(car)) continue;
             priority_observe(env, slot, reset);
             double reach = priority_lookahead_distance(car);
             max_corridor_reach = fmax(max_corridor_reach, reach + .5*hypot(car->length, car->width));
-            if (!reset && priority_position(car->prev_x, car->prev_y)) {
-                int prev = (car->ego_history_head + EGO_HISTORY_CAPACITY - 1) % EGO_HISTORY_CAPACITY;
-                reach = fmax(reach, car->ego_history[prev][4] * PRIORITY_LOOKAHEAD_SECONDS);
-                reach += hypot(car->x - car->prev_x, car->y - car->prev_y);
-            }
-            max_approach = fmax(max_approach, reach);
         }
         for (size_t idx = 0; idx < PRIORITY_AREAS; idx++) {
             PriorityAreaState* area = &tracker->areas[idx];
@@ -605,7 +586,7 @@ static void update_priority_tracker(Drive* env, int reset, ActorObservationGrid*
                     PriorityVisit* ego = &area->visits[i];
                     if (ego->entered >= 0 && ego->charged_scale < 1.0f &&
                         (ego->role == PRIORITY_YIELD || ego->role == PRIORITY_RIGHT))
-                        priority_accrue_debts(env, idx, ego, grid, max_approach);
+                        priority_accrue_debts(env, idx, ego, grid);
                 }
                 int kept = 0;
                 for (int d = 0; d < area->debt_count; d++) {

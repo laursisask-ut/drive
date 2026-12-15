@@ -50,22 +50,22 @@ static const PriorityPath* priority_blocker_route(Drive* env, const PriorityShap
                                  &env->priority_tracker->debt_search[1]);
 }
 
-static void priority_accrue_debts(Drive* env, int idx, const PriorityVisit* ego,
-                                  const ActorObservationGrid* grid, double max_approach) {
+// Debts are created only on the junction entry step. Use the same partner
+// selection and hiding as that step's observation, independently of corridor entry.
+static void priority_accrue_debts(Drive* env, int idx, const PriorityVisit* ego, ActorObservationGrid* grid) {
+    const Entity* vehicle = &env->entities[ego->actor];
+    const ActorObservationPartners* partners = visible_observation_actors(env, grid, ego->slot);
+    if (!partners->count) return;
     PriorityAreaState* area = &env->priority_tracker->areas[idx];
     const PriorityShape* shape = &priority_shapes[idx];
-    Entity entry = priority_pose_at(&env->entities[ego->actor], ego->entered);
+    Entity entry = priority_pose_at(vehicle, ego->entered);
     const PriorityPath* route = priority_project_path(env, shape, &entry, 4, NULL, &env->priority_tracker->debt_search[0]);
     if (!route || !route->count) return;
-    Entity center = {.x=(shape->xmin + shape->xmax)*.5f, .y=(shape->ymin + shape->ymax)*.5f, .respawn_timestep=-1};
-    double radius = .5*hypot(shape->xmax - shape->xmin, shape->ymax - shape->ymin) + max_approach + 4;
-    int candidates[MAX_AGENTS];
-    int count = nearby_actor_indices(env, grid, &center, radius, candidates);
-    for (int j = 0; j < count; j++) {
-        int actor = candidates[j];
+    for (int j = 0; j < partners->count; j++) {
+        int actor = partners->indices[j];
         const Entity* car = &env->entities[actor];
-        if (actor == ego->actor || !car->active_agent || !priority_valid_vehicle(car)) continue;
-        if (fabs(car->x - center.x) > radius || fabs(car->y - center.y) > radius) continue;
+        if (!car->active_agent || !priority_valid_vehicle(car) ||
+            observation_actor_is_hidden(vehicle, actor, env->timestep)) continue;
         Entity pose = priority_pose_at(car, ego->entered);
         double reach = hypot(pose.vx, pose.vy) * PRIORITY_LOOKAHEAD_SECONDS;
         if (!isfinite(reach) || pose.x < shape->xmin-reach-4 || pose.x > shape->xmax+reach+4 ||
@@ -108,8 +108,6 @@ static int priority_keep_debt(Drive* env, int idx, PriorityDebt* debt, ActorObse
     const Entity* blocker = &env->entities[debt->blocker];
     if (!ego || ego->charged_scale >= 1.0f || ego->exited < 0 ||
         !blocker->active_agent || !priority_valid_vehicle(blocker)) return 0;
-    const PriorityOverlap* overlap = priority_find_overlap(area, debt->debtor, debt->blocker);
-    if (overlap && overlap->status == PRIORITY_EXEMPT) return 0;
     double at = fmin(ego->exited, 1);
     Entity blocker_pose = priority_pose_at(blocker, at);
     if (!priority_debt_precedes(shape, ego, other, &blocker_pose, at)) return 0;

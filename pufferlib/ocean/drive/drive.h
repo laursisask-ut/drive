@@ -50,9 +50,10 @@
 
 #define INVALID_POSITION -10000.0f
 
-// Minimum distance to goal position
+// Route goals
 #define MIN_DISTANCE_TO_GOAL 2.0f
 #define INTERMEDIATE_STOP_PROBABILITY 0.10
+#define GOAL_REWARD 0.33f
 
 // Actions
 #define NOOP 0
@@ -505,8 +506,6 @@ struct Drive {
     float reward_ade;
     char* map_name;
     float dt;
-    float reward_goal;
-    float reward_goal_post_respawn;
     float goal_radius;
     int control_all_agents;
     int deterministic_agent_selection;
@@ -3359,10 +3358,6 @@ static inline float comfort_penalty_multiplier(float acceleration) {
     return 0.0f;
 }
 
-static inline int action_class(float command) {
-    return (command > 0.0f) - (command < 0.0f);
-}
-
 static inline float adaptive_steering_target(const Entity* agent, float command, float speed_squared) {
     // Binary maps leave the per-car parameters at zero.
     float gain = agent->steering_gain != 0.0f ? agent->steering_gain : 1.0f;
@@ -3409,20 +3404,16 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
     if (env->dynamics_model == CLASSIC) {
         int previous = (agent->ego_history_head + EGO_HISTORY_CAPACITY - 1) % EGO_HISTORY_CAPACITY;
         const float* sample = agent->ego_history[previous];
-        int class_changes = 0;
         if (env->action_type != 1) {
             longitudinal = ACCELERATION_VALUES[(int)action[0]] / acceleration_scale;
             lateral = STEERING_VALUES[(int)action[1]] / steering_scale;
-            class_changes += action_class(sample[5]) != action_class(longitudinal);
-            class_changes += action_class(sample[6]) != action_class(lateral);
         }
         // Convert history deltas back to m/s² and radians, then divide by the full spans.
         float delta_acceleration = fabsf(longitudinal - sample[5]) * acceleration_scale;
         float delta_steering = fabsf(lateral - sample[6]) * steering_scale;
         changed_actions = (delta_acceleration > 0.0f) + (delta_steering > 0.0f);
-        action_penalty = 0.1f * (class_changes
-            + delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
-            + delta_steering / (steering_scale - STEERING_VALUES[0]));
+        action_penalty = delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
+            + delta_steering / (steering_scale - STEERING_VALUES[0]);
     } else if (env->action_type != 1) {
         longitudinal = JERK_LONG[(int)action[0]];
         longitudinal /= longitudinal < 0 ? 15.0f : 4.0f;
@@ -4823,8 +4814,8 @@ void c_step(Drive* env){
 
         if (at_route_goal(e, short_term, speed)) {
             bool final_goal = is_final_goal(e, short_term);
-            env->rewards[i] += env->reward_goal;
-            record_reward_component(env, i, REWARD_COMPONENT_GOAL, env->reward_goal);
+            env->rewards[i] += GOAL_REWARD;
+            record_reward_component(env, i, REWARD_COMPONENT_GOAL, GOAL_REWARD);
             env->logs[i].num_goals_reached += 1;
             e->reached_goal_this_episode = 1;
             e->metrics_array[REACHED_GOAL_IDX] = 1.0f;

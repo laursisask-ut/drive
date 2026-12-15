@@ -19,8 +19,6 @@ class Drive(pufferlib.PufferEnv):
         human_agent_idx=0,
         reward_vehicle_collision=-0.1,
         reward_offroad_collision=-0.1,
-        reward_goal=1.0,
-        reward_goal_post_respawn=0.5,
         reward_ade=0.0,
         goal_radius=2.0,
         dt=0.1,
@@ -51,8 +49,6 @@ class Drive(pufferlib.PufferEnv):
         self.report_interval = report_interval
         self.reward_vehicle_collision = reward_vehicle_collision
         self.reward_offroad_collision = reward_offroad_collision
-        self.reward_goal = reward_goal
-        self.reward_goal_post_respawn = reward_goal_post_respawn
         self.goal_radius = goal_radius
         self.reward_ade = reward_ade
         self.human_agent_idx = human_agent_idx
@@ -160,8 +156,6 @@ class Drive(pufferlib.PufferEnv):
                 human_agent_idx=human_agent_idx,
                 reward_vehicle_collision=reward_vehicle_collision,
                 reward_offroad_collision=reward_offroad_collision,
-                reward_goal=reward_goal,
-                reward_goal_post_respawn=reward_goal_post_respawn,
                 reward_ade=reward_ade,
                 goal_radius=goal_radius,
                 dt=dt,
@@ -233,8 +227,6 @@ class Drive(pufferlib.PufferEnv):
                 human_agent_idx=self.human_agent_idx,
                 reward_vehicle_collision=self.reward_vehicle_collision,
                 reward_offroad_collision=self.reward_offroad_collision,
-                reward_goal=self.reward_goal,
-                reward_goal_post_respawn=self.reward_goal_post_respawn,
                 reward_ade=self.reward_ade,
                 goal_radius=self.goal_radius,
                 dt=self.dt,
