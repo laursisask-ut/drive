@@ -156,6 +156,7 @@ class Entity(Structure):
         ("intermediate_stop", c_ubyte),
         ("reverse_enabled", c_ubyte),
         ("reverse_steps", c_ubyte),
+        ("max_control_noise", c_float),
     ]
 
 class StaticRoadEntity(Structure):

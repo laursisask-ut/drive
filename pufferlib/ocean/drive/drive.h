@@ -289,6 +289,10 @@ static inline int rand_int_inclusive(int min_value, int max_value) {
     return min_value + rand() % (max_value - min_value + 1);
 }
 
+static inline float uniform_noise(float radius) {
+    return radius * (2.0f * ((float)rand() / RAND_MAX) - 1.0f);
+}
+
 static inline int grid_map_entity_type(int type) {
     return (type >= ROAD_LANE && type <= TRAFFIC_LIGHT_STOP_LINE) || type == RIGHT_HAND_STOP_LINE;
 }
@@ -3371,6 +3375,19 @@ static inline float adaptive_steering_target(const Entity* agent, float command,
     return command * (SSC_GEAR_RATIO * gain) * inverse_ratio;
 }
 
+static inline float noisy_acceleration(const Entity* agent, float acceleration) {
+    if (agent->max_control_noise == 0.0f) return acceleration;
+    float noise = uniform_noise(agent->max_control_noise);
+    return acceleration == 0.0f ? noise : acceleration * (1.0f + noise);
+}
+
+static inline float step_steering(const Entity* agent, float target, float max_delta) {
+    float delta = clip(target - agent->steering_angle, -max_delta, max_delta);
+    // Perturb only the rate-limited movement, independently of the acceleration.
+    if (agent->max_control_noise > 0.0f) delta *= 1.0f + uniform_noise(agent->max_control_noise);
+    return agent->steering_angle + delta;
+}
+
 static inline bool can_reverse(const Drive* env, const Entity* agent) {
     // Only classic discrete controls have the -5 command.
     return agent->reverse_enabled && agent->type == VEHICLE &&
@@ -3453,6 +3470,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         bool reversing = agent->reverse_steps == REVERSE_ENGAGE_STEPS;
         if (reversing && acceleration < 0.0f) acceleration = -1.0f;
         else if (agent->acceleration_gain != 0.0f) acceleration *= agent->acceleration_gain;
+        acceleration = noisy_acceleration(agent, acceleration);
         steering = adaptive_steering_target(agent, steering, speed_squared);
 
         float max_steering_rate;
@@ -3465,7 +3483,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             max_steering_rate = 0.033f;
         }
 
-        steering = agent->steering_angle + fmaxf(fminf(steering - agent->steering_angle, max_steering_rate), -max_steering_rate);
+        steering = step_steering(agent, steering, max_steering_rate);
 
         // Current state
         float x = agent->x;
@@ -3581,14 +3599,15 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
 
         // Jerk actions have no -5 acceleration command to engage reverse.
         float speed = sqrtf(agent->vx*agent->vx + agent->vy*agent->vy);
-        float v_new = clip(speed + 0.5f * (a_long_new + agent->a_long) * env->dt, 0.0f, 20.0f);
+        // Keep per-step noise out of the accumulated jerk state.
+        float acceleration = noisy_acceleration(agent, 0.5f * (a_long_new + agent->a_long));
+        float v_new = clip(speed + acceleration * env->dt, 0.0f, 20.0f);
 
         // Calculate new steering angle
         float signed_curvature = a_lat_new / fmaxf(v_new * v_new, 1e-5f);
         signed_curvature = copysignf(fmaxf(fabsf(signed_curvature), 1e-5f), signed_curvature);
         float steering_angle = atanf(signed_curvature * agent->wheelbase);
-        float delta_steer = clip(steering_angle - agent->steering_angle, -0.6f * env->dt, 0.6f * env->dt);
-        float new_steering_angle = clip(agent->steering_angle + delta_steer, -0.55f, 0.55f);
+        float new_steering_angle = clip(step_steering(agent, steering_angle, 0.6f * env->dt), -0.55f, 0.55f);
 
         // Update curvature and accel to account for limited steering
         signed_curvature = tanf(new_steering_angle) / agent->wheelbase;
@@ -4210,15 +4229,11 @@ static int write_road_observations(Drive* env, const Entity* ego, RoadObservatio
     return count;
 }
 
-static inline float partner_measurement_error(float radius) {
-    return radius * (2.0f * ((float)rand() / RAND_MAX) - 1.0f);
-}
-
 static inline void perturb_partner_motion(float* x, float* y, float* speed) {
-    *x += partner_measurement_error(0.03f);
-    *y += partner_measurement_error(0.03f);
+    *x += uniform_noise(0.03f);
+    *y += uniform_noise(0.03f);
     float speed_error_limit = fminf(0.1f * *speed, 3.0f / 3.6f);
-    *speed += partner_measurement_error(speed_error_limit);
+    *speed += uniform_noise(speed_error_limit);
 }
 
 #if defined(__SSE2__)
@@ -4288,7 +4303,7 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
             float other_speed = other_entity->speed;
             if (ego_entity->observation_errors_enabled) {
                 perturb_partner_motion(&rel_x, &rel_y, &other_speed);
-                float angle = partner_measurement_error(3.0f * (float)M_PI / 180.0f);
+                float angle = uniform_noise(3.0f * (float)M_PI / 180.0f);
                 float c = cosf(angle), s = sinf(angle);
                 float x = rel_heading_x * c - rel_heading_y * s;
                 rel_heading_y = rel_heading_x * s + rel_heading_y * c;

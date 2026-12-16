@@ -473,6 +473,7 @@ static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
     e.high_steering_rate = 0.033 * rng.uniform(0.8, 1.2);
     e.low_steering_rate_error = 0.01 * rng.uniform(0.8, 1.2);
     e.high_steering_rate_error = 0.1 * rng.uniform(0.8, 1.2);
+    e.max_control_noise = rng.uniform(0.0, 0.1);
 }
 
 static py::tuple generate(const Geometry& g, py::tuple roads, py::object rng_module,
