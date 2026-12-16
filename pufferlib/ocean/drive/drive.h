@@ -1136,7 +1136,7 @@ Entity* load_map_binary(const char* filename, Drive* env) {
             e->offroad_reward_coefficient = 1.0f;
             e->stop_line_reward_coefficient = 1.0f;
             e->priority_violation_reward_coefficient = 1.0f;
-            e->speed_limit_coefficient = 1e-3f;
+            e->speed_limit_coefficient = 2e-3f;
             e->lane_center_bias = 0.0f;
             e->goal_radius = 1.0f;
             e->goal_speed = 1.0f; // Fixed for binary maps used by validation and visualize.
