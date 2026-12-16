@@ -18,6 +18,7 @@ typedef enum { PRIORITY_CORRIDOR, PRIORITY_EXIT_ORDER, PRIORITY_LEFT_TURN_CORRID
 #define PRIORITY_AREAS (sizeof(priority_shapes) / sizeof(priority_shapes[0]))
 #define PRIORITY_BARS (sizeof(priority_bars) / sizeof(priority_bars[0]))
 #define PRIORITY_LOOKAHEAD_SECONDS 5.0
+#define PRIORITY_MAX_LOOKAHEAD_SPEED (50.0 / 3.6) // m/s
 #define PRIORITY_FULL_PENALTY_SECONDS 1.0
 #define PRIORITY_MIN_LOOKAHEAD_METERS 5.0
 #define PRIORITY_STOPPED_CORRIDOR_SCALE 0.25f
@@ -207,8 +208,9 @@ static int priority_gates_opposing(int gate, int other_gate) {
 static int priority_gate_precedes(int role, int gate, int other_role, int other_gate, PriorityCheck check) {
     if (other_role == PRIORITY_SIGNAL) return 0;
     if (role == PRIORITY_YIELD && other_role == PRIORITY_MAIN) return 1;
-    if (role == PRIORITY_RIGHT) return priority_gate_on_right(gate, other_gate);
-    if (check == PRIORITY_EXIT_ORDER || role != other_role) return 0;
+    if (check == PRIORITY_EXIT_ORDER || role != other_role)
+        return role == PRIORITY_RIGHT && priority_gate_on_right(gate, other_gate);
+    // Equal-priority corridors include opposing traffic on left turns, even at right-hand-rule junctions.
     if (priority_gate_on_right(gate, other_gate)) return 1;
     // At a skewed junction the other driver can already owe ego priority from the right.
     return check == PRIORITY_LEFT_TURN_CORRIDOR && priority_gates_opposing(gate, other_gate) &&
@@ -400,8 +402,13 @@ static void priority_observe(Drive* env, int slot, int reset) {
     }
 }
 
-static double priority_lookahead_distance(const Entity* car) {
+static double priority_lookahead_speed(const Entity* car) {
     double speed = hypot(car->vx, car->vy);
+    return isfinite(speed) ? fmin(speed, PRIORITY_MAX_LOOKAHEAD_SPEED) : speed;
+}
+
+static double priority_lookahead_distance(const Entity* car) {
+    double speed = priority_lookahead_speed(car);
     if (!isfinite(speed)) return 0;
     return fmax(PRIORITY_MIN_LOOKAHEAD_METERS, speed * PRIORITY_LOOKAHEAD_SECONDS);
 }
@@ -480,7 +487,7 @@ static int priority_blocks_path(Drive* env, const PriorityShape* shape, const Pr
         }
     }
     if (!isfinite(nearest)) return 0;
-    double speed = hypot(other->vx, other->vy);
+    double speed = priority_lookahead_speed(other);
     if (touching) *seconds_to_contact = 0;
     else if (speed > 0) *seconds_to_contact = nearest / speed;
     return 1;

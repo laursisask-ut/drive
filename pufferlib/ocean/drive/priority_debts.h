@@ -67,7 +67,7 @@ static void priority_accrue_debts(Drive* env, int idx, const PriorityVisit* ego,
         if (!car->active_agent || !priority_valid_vehicle(car) ||
             observation_actor_is_hidden(vehicle, actor, env->timestep)) continue;
         Entity pose = priority_pose_at(car, ego->entered);
-        double reach = hypot(pose.vx, pose.vy) * PRIORITY_LOOKAHEAD_SECONDS;
+        double reach = priority_lookahead_speed(&pose) * PRIORITY_LOOKAHEAD_SECONDS;
         if (!isfinite(reach) || pose.x < shape->xmin-reach-4 || pose.x > shape->xmax+reach+4 ||
             pose.y < shape->ymin-reach-4 || pose.y > shape->ymax+reach+4) continue;
         const PriorityVisit* other = priority_find_visit(area, actor);
