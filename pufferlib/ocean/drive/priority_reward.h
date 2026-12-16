@@ -21,6 +21,9 @@ typedef enum { PRIORITY_CORRIDOR, PRIORITY_EXIT_ORDER, PRIORITY_LEFT_TURN_CORRID
 #define PRIORITY_FULL_PENALTY_SECONDS 1.0
 #define PRIORITY_MIN_LOOKAHEAD_METERS 5.0
 #define PRIORITY_STOPPED_CORRIDOR_SCALE 0.25f
+#define PRIORITY_MAIN_CORRIDOR_MAX_WIDTH 2.5f
+#define PRIORITY_YIELD_CORRIDOR_MAX_WIDTH 2.0f
+#define PRIORITY_CORRIDOR_MAX_LENGTH 7.0f
 
 typedef struct {
     int actor, slot, gate, role;
@@ -258,10 +261,16 @@ static void priority_raise_visit_penalty(Drive* env, PriorityVisit* visit, float
     visit->charged_scale = scale;
 }
 
+typedef struct { double length, width; } PriorityDimensions;
+
+static inline PriorityDimensions priority_corridor_dimensions(const Entity* car, float max_width) {
+    return (PriorityDimensions){fminf(car->length, PRIORITY_CORRIDOR_MAX_LENGTH), fminf(car->width, max_width)};
+}
+
 // Slide the other actor along the span. The boxes touch when their
 // projections overlap on all four separating axes at the same travel distance.
-static double priority_span_contact_distance(const Entity* ego, double other_length, double other_width,
-                                            const PrioritySpan* span) {
+static double priority_span_contact_distance(const Entity* ego, PriorityDimensions ego_size,
+                                             PriorityDimensions other_size, const PrioritySpan* span) {
     double length = hypot(span->dx, span->dy);
     double hx = span->dx / length, hy = span->dy / length;
     double dx = ego->x - (span->x + span->first * span->dx);
@@ -273,9 +282,9 @@ static double priority_span_contact_distance(const Entity* ego, double other_len
         double ax = axes[i][0], ay = axes[i][1];
         double along = hx * ax + hy * ay;
         double offset = dx * ax + dy * ay;
-        double extent = .5 * (other_length * fabs(along) + other_width * fabs(hx * ay - hy * ax)
-            + ego->length * fabs(ego->heading_x * ax + ego->heading_y * ay)
-            + ego->width * fabs(ego->heading_x * ay - ego->heading_y * ax));
+        double extent = .5 * (other_size.length * fabs(along) + other_size.width * fabs(hx * ay - hy * ax)
+            + ego_size.length * fabs(ego->heading_x * ax + ego->heading_y * ay)
+            + ego_size.width * fabs(ego->heading_x * ay - ego->heading_y * ax));
         if (along == 0) {
             if (fabs(offset) > extent) return INFINITY;
             continue;
@@ -445,26 +454,34 @@ static int priority_blocks_path(Drive* env, const PriorityShape* shape, const Pr
                                                    physical->gate, check)) {
         return 0;
     }
-    if (physical && check_aabb_collision(ego, other)) {
+    // The other vehicle projects the priority corridor. Ego must yield to it.
+    PriorityDimensions ego_size = priority_corridor_dimensions(ego, PRIORITY_YIELD_CORRIDOR_MAX_WIDTH);
+    PriorityDimensions other_size = priority_corridor_dimensions(other, PRIORITY_MAIN_CORRIDOR_MAX_WIDTH);
+    double reach = priority_lookahead_distance(other);
+    // The lane projection can be up to four metres from the current position.
+    double radius = reach + 4 + .5*(hypot(ego_size.length, ego_size.width) + hypot(other_size.length, other_size.width));
+    if (hypot(ego->x - other->x, ego->y - other->y) > radius) return 0;
+    TTCPose a = {ego->x, ego->y, ego->heading_x, ego->heading_y};
+    TTCPose b = {other->x, other->y, other->heading_x, other->heading_y};
+    int touching = vehicle_boxes_overlap(&a, ego_size.length, ego_size.width, &b, other_size.length, other_size.width);
+    if (physical && touching) {
         *seconds_to_contact = 0;
         return 1;
     }
-    double reach = priority_lookahead_distance(other);
-    // The lane projection can be up to four metres from the current position.
-    double radius = reach + 4 + .5*(hypot(ego->length, ego->width) + hypot(other->length, other->width));
-    if (hypot(ego->x - other->x, ego->y - other->y) > radius) return 0;
     const PriorityPath* path = priority_project_vehicle_path(env, shape, other, reach, physical ? NULL : yielding, check);
     if (!path) return 0;
     double nearest = INFINITY;
     for (int i = 0; i < path->count; i++) {
         const PrioritySpan* span = &path->spans[i];
         double traveled = reach - span->remaining_at_first;
-        if (traveled < nearest)
-            nearest = fmin(nearest, traveled + priority_span_contact_distance(ego, other->length, other->width, span));
+        if (traveled < nearest) {
+            double contact = priority_span_contact_distance(ego, ego_size, other_size, span);
+            nearest = fmin(nearest, traveled + contact);
+        }
     }
     if (!isfinite(nearest)) return 0;
     double speed = hypot(other->vx, other->vy);
-    if (!physical && check_aabb_collision(ego, other)) *seconds_to_contact = 0;
+    if (touching) *seconds_to_contact = 0;
     else if (speed > 0) *seconds_to_contact = nearest / speed;
     return 1;
 }
@@ -528,7 +545,8 @@ static void priority_check_overlaps(Drive* env, int idx, ActorObservationGrid* g
         const ActorObservationPartners* partners = visible_observation_actors(env, grid, visit->slot);
         // Include corridors that reach ego from outside its observation radius.
         int candidates[MAX_AGENTS];
-        double radius = max_reach + 4 + .5*hypot(ego->length, ego->width);
+        PriorityDimensions size = priority_corridor_dimensions(ego, PRIORITY_YIELD_CORRIDOR_MAX_WIDTH);
+        double radius = max_reach + 4 + .5*hypot(size.length, size.width);
         int count = nearby_actor_indices(env, grid, ego, radius, candidates);
         float max_scale = 0.0f;
         for (int j = 0; j < count; j++) {
@@ -575,7 +593,8 @@ static void update_priority_tracker(Drive* env, int reset, ActorObservationGrid*
             if (!priority_valid_vehicle(car)) continue;
             priority_observe(env, slot, reset);
             double reach = priority_lookahead_distance(car);
-            max_corridor_reach = fmax(max_corridor_reach, reach + .5*hypot(car->length, car->width));
+            PriorityDimensions size = priority_corridor_dimensions(car, PRIORITY_MAIN_CORRIDOR_MAX_WIDTH);
+            max_corridor_reach = fmax(max_corridor_reach, reach + .5*hypot(size.length, size.width));
         }
         for (size_t idx = 0; idx < PRIORITY_AREAS; idx++) {
             PriorityAreaState* area = &tracker->areas[idx];

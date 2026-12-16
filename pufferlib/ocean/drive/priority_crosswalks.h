@@ -124,13 +124,14 @@ static double crosswalk_segment_contact(const PriorityShape* shape, const Entity
     if (fmax(x,ex) < car->x-radius || fmin(x,ex) > car->x+radius ||
         fmax(y,ey) < car->y-radius || fmin(y,ey) > car->y+radius || (x == ex && y == ey)) return INFINITY;
     PrioritySpan span = {.x=x, .y=y, .dx=ex-x, .dy=ey-y};
+    PriorityDimensions car_size = {car->length, car->width};
+    PriorityDimensions ped_size = {ped->length, ped->width + 2 * CROSSWALK_SIDE_CLEARANCE};
     double start = 0, enter, leave;
     while (crosswalk_clip(shape, x, y, ex, ey, start, &enter, &leave)) {
         span.first = fmax(start, enter);
         span.last = fmin(limit, leave);
         if (span.first > span.last) break;
-        double distance = priority_span_contact_distance(car, ped->length,
-            ped->width + 2 * CROSSWALK_SIDE_CLEARANCE, &span);
+        double distance = priority_span_contact_distance(car, car_size, ped_size, &span);
         if (isfinite(distance)) return span.first + distance / hypot(span.dx, span.dy);
         if (leave >= limit) break;
         start = nextafter(leave, INFINITY);

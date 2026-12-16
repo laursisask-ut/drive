@@ -140,7 +140,9 @@ static void priority_collect_lane_paths(Drive* env, const PriorityShape* shape, 
             float distance = trajectory_lane_distance(pose, lane, j, INFINITY, &projected);
             if (distance < best) { best = distance; segment = j; fraction = projected; }
         }
-        if (best <= .5f * pose->width)
+        float width = search->path.check == PRIORITY_EXIT_ORDER ? pose->width :
+            fminf(pose->width, PRIORITY_MAIN_CORRIDOR_MAX_WIDTH);
+        if (best <= .5f * width)
             priority_trace_start(env, shape, entrant, search, alt->dest, segment, fraction, reach);
     }
     for (int cursor = 0; cursor < search->count; cursor++)
