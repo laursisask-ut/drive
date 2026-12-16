@@ -3416,6 +3416,8 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
     float longitudinal = action[0], lateral = action[1];
     const float acceleration_scale = ACCELERATION_VALUES[CLASSIC_ACCELERATION_ACTION_BINS - 1];
     const float steering_scale = STEERING_VALUES[CLASSIC_STEERING_ACTION_BINS - 1];
+    const float speed_squared = agent->vx * agent->vx + agent->vy * agent->vy;
+    const float speed = sqrtf(speed_squared);
     int changed_actions = 0;
     float action_penalty = 0.0f;
     if (env->dynamics_model == CLASSIC) {
@@ -3426,11 +3428,12 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             lateral = STEERING_VALUES[(int)action[1]] / steering_scale;
         }
         // Convert history deltas back to m/s² and radians, then divide by the full spans.
-        float delta_acceleration = fabsf(longitudinal - sample[5]) * acceleration_scale;
+        // Below 1 km/h at the start of the step, only steering changes count.
+        float delta_acceleration = speed < 1.0f / 3.6f ? 0.0f : fabsf(longitudinal - sample[5]) * acceleration_scale;
         float delta_steering = fabsf(lateral - sample[6]) * steering_scale;
         changed_actions = (delta_acceleration > 0.0f) + (delta_steering > 0.0f);
-        action_penalty = delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
-            + delta_steering / (steering_scale - STEERING_VALUES[0]);
+        action_penalty = 0.2f * (delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
+            + delta_steering / (steering_scale - STEERING_VALUES[0]));
     } else if (env->action_type != 1) {
         longitudinal = JERK_LONG[(int)action[0]];
         longitudinal /= longitudinal < 0 ? 15.0f : 4.0f;
@@ -3458,7 +3461,6 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
             acceleration = ACCELERATION_VALUES[acceleration_index];
             steering = STEERING_VALUES[steering_index];
         }
-        float speed_squared = agent->vx * agent->vx + agent->vy * agent->vy;
         // Check the applied command before gain and friction. Braking to a stop
         // still counts as hard braking while moving.
         bool hard_braking_at_rest = speed_squared == 0.0f && acceleration == ACCELERATION_VALUES[0];
@@ -3497,7 +3499,6 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         if (acceleration > max_acceleration) acceleration = max_acceleration;
         if (acceleration < -max_acceleration) acceleration = -max_acceleration;
 
-        float speed = sqrtf(speed_squared);
         float new_speed = (reversing ? -speed : speed) + acceleration * env->dt;
         if (reversing) {
             new_speed = fmaxf(new_speed, -MAX_REVERSE_SPEED);
@@ -3598,7 +3599,6 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         }
 
         // Jerk actions have no -5 acceleration command to engage reverse.
-        float speed = sqrtf(agent->vx*agent->vx + agent->vy*agent->vy);
         // Keep per-step noise out of the accumulated jerk state.
         float acceleration = noisy_acceleration(agent, 0.5f * (a_long_new + agent->a_long));
         float v_new = clip(speed + acceleration * env->dt, 0.0f, 20.0f);
