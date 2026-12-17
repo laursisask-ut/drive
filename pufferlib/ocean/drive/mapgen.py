@@ -125,6 +125,8 @@ class Entity(Structure):
         ("object_detection_distance", c_float),
         ("road_edge_detection_distance", c_float),
         ("centerline_detection_distance", c_float),
+        ("dropout_lane", c_float),
+        ("dropout_boundary", c_float),
         ("observation_errors_enabled", c_int),
         ("hide_other_vehicles_fraction", c_float),
         ("friction_coefficient", c_float),

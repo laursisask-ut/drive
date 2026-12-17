@@ -460,6 +460,8 @@ static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
     e.object_detection_distance = rng.uniform(40, 60);
     e.road_edge_detection_distance = rng.uniform(25, 50);
     e.centerline_detection_distance = rng.uniform(40, 50);
+    e.dropout_lane = rng.unit() < 0.5 ? 0.0f : 0.25f;
+    e.dropout_boundary = rng.unit() < 0.5 ? 0.0f : 0.125f;
     e.observation_errors_enabled = rng.unit() < 0.25;
     e.hide_other_vehicles_fraction = rng.uniform(0.01, 0.04);
     e.friction_coefficient = rng.uniform(0.7, 1.3);

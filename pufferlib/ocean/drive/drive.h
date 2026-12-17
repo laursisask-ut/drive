@@ -4194,39 +4194,58 @@ static inline int road_segment_in_range(const RoadObservationSegment* seg, const
     return dx * dx + dy * dy < radius * radius;
 }
 
+static inline bool drop_road_token(const RoadObservationSegment* seg, const Entity* ego, uint32_t* rng) {
+    float rate = seg->type_feature == ROAD_LANE - 4.0f ? ego->dropout_lane :
+                 seg->type_feature == ROAD_EDGE - 4.0f ? ego->dropout_boundary : 0.0f;
+    if (rate <= 0.0f) return false;
+    // Xorshift32 keeps the per-token draws local to this observation.
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 17;
+    *rng ^= *rng << 5;
+    return (*rng >> 8) < rate * (1u << 24);
+}
+
 static int write_road_observations(Drive* env, const Entity* ego, RoadObservationNeighborhood* view, float* obs) {
     int cell = getGridIndex(env, ego->x, ego->y);
     if (cell < 0) return 0;
     if (view->cell_key != cell + 1)
         fill_road_observation_neighborhood(env, cell, view);
-    if (!view->has_signals && ego->road_edge_detection_distance <= 0 && ego->centerline_detection_distance <= 0) {
+    bool dropout = ego->dropout_lane > 0 || ego->dropout_boundary > 0;
+    if (!dropout && !view->has_signals &&
+        ego->road_edge_detection_distance <= 0 && ego->centerline_detection_distance <= 0) {
         int count = view->count < MAX_ROAD_SEGMENT_OBSERVATIONS ? view->count : MAX_ROAD_SEGMENT_OBSERVATIONS;
         write_static_roads(view->segments, count, ego, obs);
         return count;
     }
-    int count = 0;
-    for (int i = 0; i < view->count && count < MAX_ROAD_SEGMENT_OBSERVATIONS;) {
+    uint32_t rng = dropout ? (uint32_t)rand() + 1u : 0;
+    // Count visible tokens before dropout so more distant roads cannot replace dropped ones.
+    int visible = 0, written = 0;
+    for (int i = 0; i < view->count && visible < MAX_ROAD_SEGMENT_OBSERVATIONS;) {
         int first = i;
-        while (i < view->count && i - first < MAX_ROAD_SEGMENT_OBSERVATIONS - count &&
+        while (i < view->count && visible < MAX_ROAD_SEGMENT_OBSERVATIONS &&
                view->segments[i].type_feature != TRAFFIC_LIGHT_STOP_LINE - 4.0f &&
-               road_segment_in_range(&view->segments[i], ego))
+               road_segment_in_range(&view->segments[i], ego)) {
+            visible++;
+            if (drop_road_token(&view->segments[i], ego, &rng)) break;
             i++;
-        if (i != first) {
-            write_static_roads(view->segments + first, i - first, ego, obs + 7 * count);
-            count += i - first;
         }
-        if (i == view->count || count == MAX_ROAD_SEGMENT_OBSERVATIONS) break;
+        if (i != first) {
+            write_static_roads(view->segments + first, i - first, ego, obs + 7 * written);
+            written += i - first;
+        }
+        if (i == view->count || visible == MAX_ROAD_SEGMENT_OBSERVATIONS) break;
         const RoadObservationSegment* seg = &view->segments[i++];
         if (seg->type_feature != TRAFFIC_LIGHT_STOP_LINE - 4.0f) continue;
         const StaticRoadEntity* road = &env->static_road_entities[seg->road_idx];
         int color = road_traffic_light_color(env, road);
         if (color == TRAFFIC_LIGHT_OFF && road->traffic_light_off_type == NONE)
             continue;
+        visible++;
         float feature = color == TRAFFIC_LIGHT_OFF ? road->traffic_light_off_type - 4.0f : seg->type_feature;
         float attribute = color == TRAFFIC_LIGHT_OFF ? seg->attribute : traffic_light_observation_value(color);
-        write_road_segment(ego, seg, attribute, feature, obs + 7 * count++);
+        write_road_segment(ego, seg, attribute, feature, obs + 7 * written++);
     }
-    return count;
+    return written;
 }
 
 static inline void perturb_partner_motion(float* x, float* y, float* speed) {

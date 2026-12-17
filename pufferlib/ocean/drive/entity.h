@@ -91,6 +91,9 @@ struct Entity {
     // Midpoint radii in meters. Zero keeps the entire grid neighborhood visible.
     float road_edge_detection_distance;
     float centerline_detection_distance;
+    // Per-observation token dropout probabilities. Zero keeps all visible tokens.
+    float dropout_lane;
+    float dropout_boundary;
     int observation_errors_enabled;
     float hide_other_vehicles_fraction; // Zero disables intermittent actor hiding.
     float friction_coefficient;
