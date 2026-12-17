@@ -623,10 +623,15 @@ static inline float compute_speed_limit_reward(const Drive* env, const Entity* a
     float max_speed = agent->max_speed > 0.0f ? fminf(agent->max_speed, MAX_SPEED) : MAX_SPEED;
     float target_speed = fminf(speed_limit, max_speed);
     if (speed <= 0.9f * target_speed) return 0.0f;
-    if (speed >= 1.2f * target_speed) return -agent->speed_limit_coefficient;
 
-    // One quarter-wave per 10% of target speed, crossing zero at 110%.
-    float phase = (1.1f * target_speed - speed) / target_speed * (5.0f * PI);
+    // Above 110%, penalize each additional 10% linearly up to twice the coefficient.
+    float penalty_start = 1.1f * target_speed;
+    if (speed >= penalty_start) {
+        float penalty = (speed - penalty_start) / (0.1f * target_speed);
+        return -agent->speed_limit_coefficient * fminf(penalty, 2.0f);
+    }
+
+    float phase = (penalty_start - speed) / target_speed * (5.0f * PI);
     return agent->speed_limit_coefficient * sinf(phase);
 }
 
