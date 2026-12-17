@@ -3419,7 +3419,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         float delta_acceleration = speed < 1.0f / 3.6f ? 0.0f : fabsf(longitudinal - sample[5]) * acceleration_scale;
         float delta_steering = fabsf(lateral - sample[6]) * steering_scale;
         changed_actions = (delta_acceleration > 0.0f) + (delta_steering > 0.0f);
-        action_penalty = 0.2f * (delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
+        action_penalty = 0.1f * (delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
             + delta_steering / (steering_scale - STEERING_VALUES[0]));
     } else if (env->action_type != 1) {
         longitudinal = JERK_LONG[(int)action[0]];
