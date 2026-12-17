@@ -17,6 +17,47 @@ from pufferlib.ocean.drive.drive import Drive
 from pufferlib.ocean.drive.mapgen import agents_per_generated_map
 
 
+def _cpu_list(path):
+    """CPUs named by a sysfs cpulist file such as "0-7,16-23"."""
+    cpus = set()
+    for part in Path(path).read_text().strip().split(","):
+        lo, _, hi = part.partition("-")
+        cpus.update(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def plan_cpus(workers, allowed):
+    """Choose one CPU per environment worker and the CPUs of the learner thread.
+
+    Returns (worker_cpus, learner_cpus); learner_cpus is None when `allowed` has no physical core left for
+    the learner.  Each worker gets one hardware thread of its own physical core, and the cores are dealt out
+    evenly over the last-level-cache domains: environments that step at the same time evict each other's
+    map data.  The learner thread launches every GPU kernel and busy-waits on the GPU, so sharing a core
+    with a stepping environment slows both; it gets every hardware thread of a free physical core in the
+    cache domain with the fewest workers.
+    """
+    cores, domains = {}, {}
+    for cpu in sorted(allowed):
+        base = Path(f"/sys/devices/system/cpu/cpu{cpu}")
+        key = tuple((base / "topology" / name).read_text().strip() for name in ("physical_package_id", "core_id"))
+        if key not in cores:
+            cache = base / "cache/index3/shared_cpu_list"
+            domain = min(_cpu_list(cache)) if cache.exists() else key[0]
+            domains.setdefault(domain, []).append(key)
+        cores.setdefault(key, []).append(cpu)
+    if len(cores) < workers:
+        raise ValueError(f"Need {workers} CPUs; affinity contains {len(cores)}")
+    load = dict.fromkeys(domains, 0)
+    worker_cpus = []
+    for _ in range(workers):
+        domain = min((d for d in domains if domains[d]), key=load.get)
+        load[domain] += 1
+        worker_cpus.append(cores[domains[domain].pop(0)][0])
+    free = [d for d in domains if domains[d]]
+    learner_cpus = set(cores[domains[min(free, key=load.get)][0]]) if free else None
+    return worker_cpus, learner_cpus
+
+
 def _worker(pipe, core, env_kwargs, seed, arrays, shapes):
     env = None
     try:
@@ -88,34 +129,24 @@ class CudaDriveRollout:
     def async_reset(self, seed):
         ctx = mp.get_context("forkserver")
         mp.set_forkserver_preload(["pufferlib.ocean.drive.cuda_rollout"])
-        physical = {}
-        for cpu in sorted(os.sched_getaffinity(0)):
-            topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-            key = tuple((topology / name).read_text().strip() for name in ("physical_package_id", "core_id"))
-            physical.setdefault(key, cpu)
-        cores = list(physical.values())
-        if len(cores) < self.workers:
-            raise ValueError(f"Need {self.workers} CPUs; affinity contains {len(cores)}")
-        # Each worker owns one hardware thread of its core. The learner thread launches every GPU
-        # kernel, so it must not share a core with a stepping env: it takes the workers' SMT siblings
-        # when the allocation holds them, and during collection parks on the core of a waiting worker.
-        allowed = set(os.sched_getaffinity(0))
+        cores, own_core = plan_cpus(self.workers, os.sched_getaffinity(0))
         self.park_cpu = {}
-        for w, cpu in enumerate(cores[:self.workers]):
-            siblings = set()
-            text = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
-            for part in text.split(","):
-                lo, _, hi = part.partition("-")
-                siblings.update(range(int(lo), int(hi or lo) + 1))
-            siblings.discard(cpu)
-            self.park_cpu[w] = min(siblings) if siblings else cpu
-        spare = set(self.park_cpu.values()) - set(cores[:self.workers])
-        try:
-            os.sched_setaffinity(0, spare or cores)
-        except OSError:
-            # The siblings are outside this task's cpuset: share the workers' threads as before.
-            os.sched_setaffinity(0, cores)
-            self.park_cpu = {w: cpu for w, cpu in enumerate(cores[:self.workers])}
+        if own_core:
+            # A core of its own: the learner never shares one with a stepping env, so it never parks.
+            os.sched_setaffinity(0, own_core)
+        else:
+            # Every physical core holds a worker. The learner takes the workers' SMT siblings when the
+            # allocation holds them, and during collection parks on the core of a waiting worker.
+            for w, cpu in enumerate(cores):
+                siblings = _cpu_list(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") - {cpu}
+                self.park_cpu[w] = min(siblings) if siblings else cpu
+            spare = set(self.park_cpu.values()) - set(cores)
+            try:
+                os.sched_setaffinity(0, spare or cores)
+            except OSError:
+                # The siblings are outside this task's cpuset: share the workers' threads as before.
+                os.sched_setaffinity(0, cores)
+                self.park_cpu = {w: cpu for w, cpu in enumerate(cores)}
         self.learner_cpus = os.sched_getaffinity(0)
         d, = self.single_observation_space.shape
         self.inputs = torch.empty((self.batch_units, self.unit, d), device="cuda", dtype=torch.bfloat16)
@@ -142,7 +173,8 @@ class CudaDriveRollout:
                 c.send(self.staging[w])
             print(f"Drive CUDA rollout: {self.workers} workers x {self.n // agents_per_generated_map} maps x "
                   f"{agents_per_generated_map} agents, forward batch {self.agents_per_batch}, worker H2D, "
-                  f"learner on {len(self.learner_cpus)} {'spare' if spare else 'shared'} CPUs", flush=True)
+                  f"workers on CPUs {cores}, learner on CPUs {sorted(self.learner_cpus)}"
+                  f"{'' if own_core else ' (parking)'}", flush=True)
         except BaseException:
             self.close()
             raise
@@ -164,7 +196,7 @@ class CudaDriveRollout:
 
     def _park(self, leaving=()):
         """Pin the learner thread to the core of the waiting worker that will be stepped last."""
-        if self.parked is not None and self.parked not in leaving:
+        if not self.park_cpu or (self.parked is not None and self.parked not in leaving):
             return
         for w in reversed(self.ready):
             if w not in leaving:

@@ -169,12 +169,18 @@ def supported(model, observations):
 @torch.compiler.disable
 def compact_forward(model, observations):
     prepare_fn, dense = _compiled_functions()
+    compiled_packed = _compiled_packed
     if not supported(model, observations):
-        return dense(model, observations)
+        # Other tensor-core GPUs (RTX 3090, A100, ...) run the same packed model with Triton kernels.
+        from pufferlib.ocean.drive import wayformer_sm80
+
+        if not wayformer_sm80.supported(model, observations):
+            return dense(model, observations)
+        compiled_packed = wayformer_sm80.compiled_packed
     cu, maps, vehicles, info = prepare_fn(observations, model.encoder.ego_dim)
     # One host transfer provides the token count and validates the prefix layout.
     total, holes = info.tolist()
     if holes:
         return dense(model, observations)
     mode = "training" if torch.is_grad_enabled() else ("rollout" if model.decoder.seed.requires_grad else "anchor")
-    return _compiled_packed(mode)(model, observations, cu, maps, vehicles, total)
+    return compiled_packed(mode)(model, observations, cu, maps, vehicles, total)
