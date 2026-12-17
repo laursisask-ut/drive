@@ -9,12 +9,6 @@
 #define MAX_AGENTS 16384  // 5120 policy vehicles + 2048 parked + 8192 pedestrians + 1024 obstacles.
 #define MAX_HIDDEN_VEHICLES 3
 
-// Autoware Mini Lexus SSC defaults (config/vehicle.yaml).
-#define SSC_GEAR_RATIO 16.135f
-#define AGR_COEF_A 15.713f
-#define AGR_COEF_B 0.053f
-#define AGR_COEF_C 0.042f
-
 typedef struct {
     int entity_idx;
     int until_timestep; // Exclusive; zero marks an unused slot.
@@ -97,10 +91,7 @@ struct Entity {
     int observation_errors_enabled;
     float hide_other_vehicles_fraction; // Zero disables intermittent actor hiding.
     float friction_coefficient;
-    float steering_gain; // Multiplier for SSC_GEAR_RATIO.
-    float agr_coef_a;
-    float agr_coef_b;
-    float agr_coef_c;
+    float steering_gain;
     float acceleration_gain;
 
     // Jerk dynamics

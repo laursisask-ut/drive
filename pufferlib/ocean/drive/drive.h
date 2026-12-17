@@ -3362,19 +3362,6 @@ static inline float comfort_penalty_multiplier(float acceleration) {
     return 0.0f;
 }
 
-static inline float adaptive_steering_target(const Entity* agent, float command, float speed_squared) {
-    // Binary maps leave the per-car parameters at zero.
-    float gain = agent->steering_gain != 0.0f ? agent->steering_gain : 1.0f;
-    float a = agent->agr_coef_a > 0.0f ? agent->agr_coef_a : AGR_COEF_A;
-    float b = agent->agr_coef_b > 0.0f ? agent->agr_coef_b : AGR_COEF_B;
-    float c = agent->agr_coef_c > 0.0f ? agent->agr_coef_c : AGR_COEF_C;
-
-    // Use the magnitude of SSC's steering wheel angle for symmetric left/right response.
-    // With wheel = tire * ratio, ratio = a + b*v² - c*|wheel| gives the inverse below.
-    float inverse_ratio = (1.0f + c * fabsf(agent->steering_angle)) / (a + b * speed_squared);
-    return command * (SSC_GEAR_RATIO * gain) * inverse_ratio;
-}
-
 static inline float noisy_acceleration(const Entity* agent, float acceleration) {
     if (agent->max_control_noise == 0.0f) return acceleration;
     float noise = uniform_noise(agent->max_control_noise);
@@ -3473,7 +3460,7 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         if (reversing && acceleration < 0.0f) acceleration = -1.0f;
         else if (agent->acceleration_gain != 0.0f) acceleration *= agent->acceleration_gain;
         acceleration = noisy_acceleration(agent, acceleration);
-        steering = adaptive_steering_target(agent, steering, speed_squared);
+        if (agent->steering_gain != 0.0f) steering *= agent->steering_gain;
 
         float max_steering_rate;
         if (agent->low_steering_rate && agent->high_steering_rate) {

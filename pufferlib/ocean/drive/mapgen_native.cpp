@@ -467,9 +467,6 @@ static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
     e.friction_coefficient = rng.uniform(0.7, 1.3);
     e.acceleration_gain = rng.uniform(0.9, 1.1);
     e.steering_gain = rng.uniform(0.9, 1.1);
-    e.agr_coef_a = AGR_COEF_A * rng.uniform(0.9, 1.1);
-    e.agr_coef_b = AGR_COEF_B * rng.uniform(0.9, 1.1);
-    e.agr_coef_c = AGR_COEF_C * rng.uniform(0.9, 1.1);
     e.wheelbase = rng.uniform(0.55, 0.65) * e.length;
     e.low_steering_rate = 0.018 * rng.uniform(0.8, 1.2);
     e.high_steering_rate = 0.033 * rng.uniform(0.8, 1.2);
