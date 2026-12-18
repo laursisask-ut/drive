@@ -6,7 +6,7 @@ ENV=$1
 MODE=${2:-local}
 PLATFORM="$(uname -s)"
 
-if [ "$ENV" = "visualize" ] || [ "$ENV" = "evaluate" ]; then
+if [ "$ENV" = "visualize" ] || [ "$ENV" = "evaluate" ] || [ "$ENV" = "debug_straight" ]; then
     SRC_DIR="pufferlib/ocean/drive"
 else
     SRC_DIR="pufferlib/ocean/$ENV"
@@ -72,10 +72,12 @@ fi
 # Detect available compiler and set compiler-specific flags
 if command -v clang >/dev/null 2>&1; then
     COMPILER="clang"
+    CXX_COMPILER="${CXX:-clang++}"
     ERROR_LIMIT_FLAG="-ferror-limit=3"
     echo "Using clang compiler"
 else
     COMPILER="gcc"
+    CXX_COMPILER="${CXX:-g++}"
     ERROR_LIMIT_FLAG="-fmax-errors=3"
     echo "Using gcc compiler (clang not found)"
 fi
@@ -104,6 +106,95 @@ if [ "$PLATFORM" = "Darwin" ]; then
         -framework IOKit
         -framework CoreVideo
     )
+fi
+
+if [ "$ENV" = "visualize" ]; then
+    PYTHON_BIN="${PUFFER_TORCH_PYTHON:-.venv/bin/python}"
+    if [ ! -x "$PYTHON_BIN" ]; then
+        PYTHON_BIN="python3"
+    fi
+
+    TORCH_LIB_DIR="$("$PYTHON_BIN" - <<'PY'
+from torch.utils.cpp_extension import library_paths
+print(library_paths()[0])
+PY
+)"
+
+    TORCH_INCLUDE_FLAGS=()
+    while IFS= read -r include_dir; do
+        TORCH_INCLUDE_FLAGS+=("-I$include_dir")
+    done < <("$PYTHON_BIN" - <<'PY'
+from torch.utils.cpp_extension import include_paths
+for path in include_paths():
+    print(path)
+PY
+)
+
+    COMMON_C_FLAGS=(
+        -Wall
+        -I./$RAYLIB_NAME/include
+        -I./$BOX2D_NAME/include
+        -I./$BOX2D_NAME/src
+        -I./pufferlib/extensions
+        -I./inih-r62
+        -DPLATFORM_DESKTOP
+        $ERROR_LIMIT_FLAG
+    )
+
+    LINK_FLAGS=(
+        $LINK_ARCHIVES
+        -lm
+        -lpthread
+        -llz4
+        -L"$TORCH_LIB_DIR"
+        -Wl,-rpath,"$TORCH_LIB_DIR"
+        -ltorch
+        -ltorch_cpu
+        -lc10
+    )
+
+    if [ "$PLATFORM" = "Darwin" ]; then
+        LINK_FLAGS+=(
+            -framework Cocoa
+            -framework IOKit
+            -framework CoreVideo
+        )
+    fi
+
+    if [ "$MODE" = "local" ]; then
+        echo "Building visualize with LibTorch for local testing..."
+        OPT_FLAGS=(-g -O0)
+        SANITIZER_FLAGS=()
+        if [ "$PLATFORM" = "Linux" ]; then
+            SANITIZER_FLAGS=(
+                -fsanitize=address,undefined,bounds,pointer-overflow,leak
+                -fno-omit-frame-pointer
+            )
+        fi
+    elif [ "$MODE" = "fast" ]; then
+        echo "Building optimized visualize with LibTorch..."
+        OPT_FLAGS=(-pg -O2 -DNDEBUG)
+        SANITIZER_FLAGS=()
+    else
+        echo "Invalid mode specified: local|fast|web"
+        exit 1
+    fi
+
+    BUILD_DIR="/tmp/puffer_visualize_build_$$"
+    mkdir -p "$BUILD_DIR"
+    "$COMPILER" "${OPT_FLAGS[@]}" "${COMMON_C_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" \
+        -c "$SRC_DIR/$ENV.c" -o "$BUILD_DIR/visualize.o"
+    "$COMPILER" "${OPT_FLAGS[@]}" "${COMMON_C_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" \
+        -c ./inih-r62/ini.c -o "$BUILD_DIR/ini.o"
+    "$CXX_COMPILER" -std=c++17 "${OPT_FLAGS[@]}" "${COMMON_C_FLAGS[@]}" \
+        "${TORCH_INCLUDE_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" \
+        -c "$SRC_DIR/torch_model.cc" -o "$BUILD_DIR/torch_model.o"
+    "$CXX_COMPILER" "${OPT_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" \
+        "$BUILD_DIR/visualize.o" "$BUILD_DIR/ini.o" "$BUILD_DIR/torch_model.o" \
+        -o "$ENV" "${LINK_FLAGS[@]}"
+    rm -rf "$BUILD_DIR"
+    echo "Built to: $ENV"
+    exit 0
 fi
 
 echo ${FLAGS[@]}
