@@ -5,6 +5,19 @@
 #define CROSSWALK_WAITING_SPEED_LIMIT (5.0f / 3.6f) // m/s
 #define CROSSWALK_WAITING_FULL_PENALTY_SPEED (30.0f / 3.6f) // m/s
 
+static int crosswalk_light_color(const Drive* env, const PriorityCrosswalk* area) {
+    const TrafficLightController* controller = area->controller;
+    if (!env->traffic_lights_enabled || !controller) return TRAFFIC_LIGHT_OFF;
+    const TrafficLightPlan* plan = controller->plan;
+    if (controller->scripted) {
+        if (!controller->scripted_active) return TRAFFIC_LIGHT_OFF;
+        unsigned straight = plan->crosswalks[area->column].straight;
+        return (controller->scripted_green & straight) ? TRAFFIC_LIGHT_RED : TRAFFIC_LIGHT_GREEN;
+    }
+    // Pedestrians keep the current indication through vehicle yellow.
+    return plan->phases[controller->phase].crosswalks[area->column] == 'R' ? TRAFFIC_LIGHT_RED : TRAFFIC_LIGHT_GREEN;
+}
+
 // Crosswalks are sorted by xmin. Start with the first potentially overlapping crossing.
 static int crosswalk_first_candidate(const PriorityTracker* tracker, double xmin) {
     int lo = 0, hi = tracker->crosswalk_count;
@@ -33,7 +46,8 @@ static int crosswalk_mark_waiting_experts(const Drive* env) {
         for (int i = crosswalk_first_candidate(tracker, expert->x); i < tracker->crosswalk_count; i++) {
             PriorityCrosswalk* area = &tracker->crosswalks[i];
             if (area->shape.xmin > expert->x) break;
-            if (!area->has_waiting_expert && priority_inside(&area->shape, expert->x, expert->y)) {
+            if (!area->has_waiting_expert && priority_inside(&area->shape, expert->x, expert->y) &&
+                crosswalk_light_color(env, area) != TRAFFIC_LIGHT_RED) {
                 area->has_waiting_expert = 1;
                 any_waiting = 1;
             }
@@ -190,6 +204,7 @@ static void crosswalk_check_corridors(Drive* env, ActorObservationGrid* grid) {
                 area->charged_step[slot] = env->timestep + 1;
                 if (!tracker->corridor_blockers) continue;
             }
+            if (crosswalk_light_color(env, area) == TRAFFIC_LIGHT_RED) continue;
             const ActorObservationPartners* partners = visible_observation_actors(env, grid, slot);
             float scale = 0;
             for (int j = 0; j < partners->count; j++) {

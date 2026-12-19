@@ -3,6 +3,7 @@
 NONE = 0
 ROAD_LANE = 4
 STOP_SIGN = 7
+CROSSWALK = 8
 TRAFFIC_LIGHT_STOP_LINE = 9
 RIGHT_HAND_STOP_LINE = 11
 TRAFFIC_LIGHT_YIELD_FLAG = 0x200  # Must match drive.h; adds no record payload.

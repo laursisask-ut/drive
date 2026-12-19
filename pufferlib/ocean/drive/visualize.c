@@ -84,7 +84,8 @@ static void draw_priority_gate(float x, float y, float dx, float dy, Color color
     DrawTriangle3D(Vector3Subtract(base, left), tip, Vector3Add(base, left), color);
 }
 
-static void draw_priority_crosswalks(const PriorityTracker* tracker, Camera3D camera, Color shade) {
+static void draw_priority_crosswalks(const Drive* env, Camera3D camera, Color shade) {
+    const PriorityTracker* tracker = env->priority_tracker;
     int height = GetRenderHeight();
     if (!tracker->crosswalk_count || height <= 0 || camera.fovy <= 0) return;
     double pixel = (double)camera.fovy / height;
@@ -95,12 +96,14 @@ static void draw_priority_crosswalks(const PriorityTracker* tracker, Camera3D ca
     // Clip one horizontal span per visible pixel row against the reward
     // footprint. A bent crossing can cover several disjoint spans on a row.
     rlBegin(RL_QUADS);
-    rlColor4ub(shade.r, shade.g, shade.b, shade.a);
     for (int i = crosswalk_first_candidate(tracker, xmin); i < tracker->crosswalk_count; i++) {
         const PriorityShape* shape = &tracker->crosswalks[i].shape;
         if (shape->xmin > xmax) break;
         double left = fmax(xmin, shape->xmin), right = fmin(xmax, shape->xmax);
         if (left >= right || shape->ymax < ymin || shape->ymin > ymin + camera.fovy) continue;
+        int light = crosswalk_light_color(env, &tracker->crosswalks[i]);
+        Color color = light == TRAFFIC_LIGHT_OFF ? shade : traffic_light_render_color(light);
+        rlColor4ub(color.r, color.g, color.b, shade.a);
         int first = (int)fmax(0, floor((shape->ymin - ymin) / pixel));
         int end = (int)fmin(height, ceil((shape->ymax - ymin) / pixel));
         for (int row = first; row < end; row++) {
@@ -135,7 +138,7 @@ static void draw_priority_rules(Drive* env, uint8_t* highlights, Camera3D camera
         [PRIORITY_SIGNAL] = SKYBLUE,
     };
     const Color shade = Fade(YELLOW, 0.25f);
-    draw_priority_crosswalks(env->priority_tracker, camera, shade);
+    draw_priority_crosswalks(env, camera, shade);
     PriorityViewArea areas[PRIORITY_AREAS];
     int area_count = 0;
     for (size_t index = 0; index < PRIORITY_AREAS; index++) {

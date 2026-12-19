@@ -33,7 +33,7 @@ from pufferlib.ocean.drive.pedestrian_routing import DEFAULT_TRAJECTORY_POINTS
 from pufferlib.ocean.drive.obstacle_spawns import load_obstacle_positions
 from pufferlib.ocean.drive.observation import HISTORY_CAPACITY
 from pufferlib.ocean.drive.road_types import (
-    LANE_LEFT_TURN_FLAG, RIGHT_HAND_STOP_LINE, ROAD_LANE, STOP_SIGN, TRAFFIC_LIGHT_STOP_LINE,
+    CROSSWALK, LANE_LEFT_TURN_FLAG, RIGHT_HAND_STOP_LINE, ROAD_LANE, STOP_SIGN, TRAFFIC_LIGHT_STOP_LINE,
     TRAFFIC_LIGHT_YIELD_FLAG, stop_line_fallback_type,
 )
 
@@ -130,21 +130,25 @@ class Entity(Structure):
         ("observation_errors_enabled", c_int),
         ("hide_other_vehicles_fraction", c_float),
         ("friction_coefficient", c_float),
-        ("steering_gain", c_float),
-        ("acceleration_gain", c_float),
-        # Jerk dynamics
+        ("acceleration_shifts", c_float * 7),
+        ("steering_shifts", c_float * 13),
+        # Actuator state and limits
         ("a_long", c_float),
         ("a_lat", c_float),
         ("jerk_long", c_float),
         ("jerk_lat", c_float),
+        ("acceleration_jerk", c_float),
         ("steering_angle", c_float),
+        ("steering_rate", c_float),
+        ("steering_jerk", c_float),
         ("wheelbase", c_float),
         ("low_steering_rate", c_float),
         ("high_steering_rate", c_float),
         ("low_steering_rate_error", c_float),
         ("high_steering_rate_error", c_float),
-        # Private actuator state; must match ACTION_QUEUE_CAPACITY in drive.h.
-        ("action_delay_steps", c_int),
+        # Private actuator state must match entity.h.
+        ("acceleration_delay_steps", c_int),
+        ("steering_delay_steps", c_int),
         ("action_queue_head", c_int),
         ("action_queue", (c_float * 2) * 4),
         ("ego_history_head", c_int),
@@ -170,6 +174,7 @@ class StaticRoadEntity(Structure):
         ("speed_limit", c_float),  # m/s
         ("stop_line_id", c_int),
         ("turns_left", c_int),
+        ("crosswalk_id", c_int),
     ]
 
 utm_origin_lat = 58.385345
@@ -1137,7 +1142,8 @@ def lanelet_speed_limit(lanelet):
 
 
 def generate_shared_static_road_entities():
-    def add_linestring_segments_in_box(entity_type, linestring, traffic_light_idx=-1, speed_limit=0.0, turns_left=False):
+    def add_linestring_segments_in_box(entity_type, linestring, traffic_light_idx=-1, speed_limit=0.0,
+                                       turns_left=False, crosswalk_id=0):
         x = []
         y = []
         z = []
@@ -1148,7 +1154,8 @@ def generate_shared_static_road_entities():
         if x:
             off_type = stop_line_fallback_type(linestring.attributes) if entity_type == TRAFFIC_LIGHT_STOP_LINE else 0
             stop_line_id = linestring.id if entity_type == TRAFFIC_LIGHT_STOP_LINE else 0
-            roads.append((entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id, turns_left))
+            roads.append((entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id, turns_left,
+                          crosswalk_id))
 
     roads = []
     for lanelet in lanelet2_map.laneletLayer:
@@ -1159,8 +1166,8 @@ def generate_shared_static_road_entities():
             add_linestring_segments_in_box(ROAD_LANE, lanelet.centerline, speed_limit=lanelet_speed_limit(lanelet),
                                            turns_left=turns_left)
         elif lanelet.attributes["subtype"] == "crosswalk":
-            add_linestring_segments_in_box(8, lanelet.leftBound)
-            add_linestring_segments_in_box(8, lanelet.rightBound)
+            add_linestring_segments_in_box(CROSSWALK, lanelet.leftBound, crosswalk_id=lanelet.id)
+            add_linestring_segments_in_box(CROSSWALK, lanelet.rightBound, crosswalk_id=lanelet.id)
 
     seen_traffic_light_lines = set()
     traffic_light_counter = 0
@@ -1186,7 +1193,8 @@ def generate_shared_static_road_entities():
 
     entities = alloc_static_road_entities(len(roads))
 
-    for i, (entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id, turns_left) in enumerate(roads):
+    for i, (entity_type, x, y, z, traffic_light_idx, off_type, speed_limit, stop_line_id, turns_left,
+            crosswalk_id) in enumerate(roads):
         ent = entities[i]
         ent.type = entity_type
         ent.array_size = len(x)
@@ -1198,6 +1206,7 @@ def generate_shared_static_road_entities():
         ent.speed_limit = speed_limit
         ent.stop_line_id = stop_line_id
         ent.turns_left = turns_left
+        ent.crosswalk_id = crosswalk_id
 
     return entities, len(roads)
 
@@ -1487,9 +1496,9 @@ def save_map_binary(map_tuple, path):
                 f.write(pack_float_array(ent.multi_goal_position_y, ent.multi_goal_count))
                 f.write(pack_float_array(ent.multi_goal_position_z, ent.multi_goal_count))
             else:
-                # A signal's OSM way ID occupies the legacy road expert field.
-                stop_line_id = getattr(ent, "stop_line_id", 0) if ent.type == TRAFFIC_LIGHT_STOP_LINE else 0
-                f.write(struct.pack("ffffffi", 0, 0, 0, 0, 0, 0, stop_line_id))
+                # Keep the OSM way or crosswalk lanelet ID in the legacy road expert field.
+                osm_id = getattr(ent, "crosswalk_id", 0) if ent.type == CROSSWALK else getattr(ent, "stop_line_id", 0)
+                f.write(struct.pack("ffffffi", 0, 0, 0, 0, 0, 0, osm_id))
 
 if __name__ == "__main__":
     generate_map()

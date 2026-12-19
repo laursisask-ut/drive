@@ -71,6 +71,8 @@ typedef struct {
 } PriorityAreaState;
 typedef struct {
     PriorityShape shape;
+    const TrafficLightController* controller;
+    int column; // Pedestrian column in the controller's phase table.
     int has_waiting_expert;
     int* charged_step; // Per policy slot, last occupied tick + 1 after a corridor penalty.
 } PriorityCrosswalk;

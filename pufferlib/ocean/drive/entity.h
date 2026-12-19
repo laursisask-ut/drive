@@ -9,6 +9,14 @@
 #define MAX_AGENTS 16384  // 5120 policy vehicles + 2048 parked + 8192 pedestrians + 1024 obstacles.
 #define MAX_HIDDEN_VEHICLES 3
 
+// Classic commands shared by the simulator and vehicle parameter sampling.
+static const float ACCELERATION_VALUES[7] = {-5.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 4.0f};
+static const float STEERING_VALUES[13] = {-0.667f, -0.500f, -0.333f, -0.167f, -0.08f, -0.01f, 0.000f, 0.01f, 0.08f, 0.167f, 0.333f, 0.500f, 0.667f};
+enum {
+    CLASSIC_ACCELERATION_ACTION_BINS = sizeof(ACCELERATION_VALUES) / sizeof(ACCELERATION_VALUES[0]),
+    CLASSIC_STEERING_ACTION_BINS = sizeof(STEERING_VALUES) / sizeof(STEERING_VALUES[0]),
+};
+
 typedef struct {
     int entity_idx;
     int until_timestep; // Exclusive; zero marks an unused slot.
@@ -91,24 +99,31 @@ struct Entity {
     int observation_errors_enabled;
     float hide_other_vehicles_fraction; // Zero disables intermittent actor hiding.
     float friction_coefficient;
-    float steering_gain;
-    float acceleration_gain;
+    // Fixed offsets per command, in m/s² and radians respectively.
+    float acceleration_shifts[CLASSIC_ACCELERATION_ACTION_BINS];
+    float steering_shifts[CLASSIC_STEERING_ACTION_BINS];
 
-    // Jerk dynamics
-    float a_long;
+    // Actuator state and limits. Zero limits use the simulator defaults.
+    float a_long;             // Current longitudinal acceleration (m/s²).
     float a_lat;
-    float jerk_long;
+    float jerk_long;          // Applied longitudinal jerk command (m/s³).
     float jerk_lat;
+    float acceleration_jerk;  // CLASSIC longitudinal jerk limit (m/s³).
+
     float steering_angle;
+    float steering_rate;      // Current front wheel angular velocity (rad/s).
+    float steering_jerk;      // Angular acceleration limit (rad/s²).
     float wheelbase;
+    // CLASSIC rate limits are stored as angle changes per nominal 0.1 s step.
     float low_steering_rate;
     float high_steering_rate;
     float low_steering_rate_error;
     float high_steering_rate_error;
 
-    // Private actuator state; delay is fixed for an episode. Discrete indices
+    // Independent actuator delays are fixed for an episode. Discrete indices
     // and continuous commands both fit exactly in these two-component rows.
-    int action_delay_steps;
+    int acceleration_delay_steps;
+    int steering_delay_steps;
     int action_queue_head;
     float action_queue[ACTION_QUEUE_CAPACITY][2];
 

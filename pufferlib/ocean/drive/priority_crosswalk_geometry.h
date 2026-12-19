@@ -125,9 +125,11 @@ static int crosswalk_touches_car(const PriorityShape* shape, const Entity* car) 
 // each boundary into consecutive two-point records with a shared endpoint.
 static int crosswalk_read_boundary(const Drive* env, int road, PriorityPoint** points, int* count, int* capacity) {
     *count = 0;
+    int first = road;
     while (road < env->num_roads) {
         const StaticRoadEntity* side = &env->static_road_entities[road];
         if (side->type != CROSSWALK || !side->array_size) break;
+        if (side->crosswalk_id != env->static_road_entities[first].crosswalk_id) break;
         if (*count && (side->array_size != 2 || (*points)[*count-1].x != side->traj_x[0] ||
                        (*points)[*count-1].y != side->traj_y[0])) break;
         for (int i = 0; i < side->array_size; i++) {
@@ -160,18 +162,41 @@ static int crosswalk_order(const void* a, const void* b) {
     return (x > y) - (x < y);
 }
 
+// Only bind crossings whose controller is present in this map. Old road
+// records have no lanelet ID, so match their footprint in Tartu coordinates.
+static void crosswalk_bind_light(const Drive* env, PriorityCrosswalk* area, int lanelet_id) {
+    float x = (area->shape.xmin + area->shape.xmax) * .5f;
+    float y = (area->shape.ymin + area->shape.ymax) * .5f;
+    for (int i = 0; i < env->num_light_controllers; i++) {
+        const TrafficLightController* controller = &env->light_controllers[i];
+        const SignalCrosswalk* crossings = controller->plan->crosswalks;
+        if (!crossings) continue;
+        for (int col = 0; crossings[col].lanelet_id; col++) {
+            const SignalCrosswalk* crossing = &crossings[col];
+            bool matches = lanelet_id ? crossing->lanelet_id == lanelet_id :
+                fabsf(crossing->x - x) < .05f && fabsf(crossing->y - y) < .05f;
+            if (!matches) continue;
+            area->controller = controller;
+            area->column = col;
+            return;
+        }
+    }
+}
+
 static void crosswalk_load_shapes(Drive* env, PriorityTracker* tracker) {
     PriorityPoint *left = NULL, *right = NULL;
     int left_cap = 0, right_cap = 0, capacity = 0;
     for (int road = 0; road < env->num_roads;) {
         if (env->static_road_entities[road].type != CROSSWALK ||
             env->static_road_entities[road].array_size < 1) { road++; continue; }
+        int lanelet_id = env->static_road_entities[road].crosswalk_id;
         int nl, nr = 0;
         road = crosswalk_read_boundary(env, road, &left, &nl, &left_cap);
         if (nl < 2) continue;
         int outline = crosswalk_outline_vertices(left, nl);
         if (outline) nl = outline;
         else {
+            if (road == env->num_roads || env->static_road_entities[road].crosswalk_id != lanelet_id) continue;
             int next = crosswalk_read_boundary(env, road, &right, &nr, &right_cap);
             if (nr < 2 || crosswalk_outline_vertices(right, nr)) continue;
             // Cropping can omit one side. Only pair co-directed boundaries
@@ -202,6 +227,7 @@ static void crosswalk_load_shapes(Drive* env, PriorityTracker* tracker) {
             shape->xmax = fmax(shape->xmax, p.x+CROSSWALK_PADDING);
             shape->ymax = fmax(shape->ymax, p.y+CROSSWALK_PADDING);
         }
+        crosswalk_bind_light(env, area, lanelet_id);
         tracker->max_crosswalk_width = fmax(tracker->max_crosswalk_width, shape->xmax-shape->xmin);
     }
     free(left);
