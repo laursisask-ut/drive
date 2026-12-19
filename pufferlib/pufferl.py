@@ -233,14 +233,23 @@ class PuffeRL:
         obs_dtype = pufferlib.pytorch.numpy_to_torch_dtype_dict[obs_space.dtype]
         if obs_dtype.is_floating_point:
             obs_dtype = policy_dtype
-        self.observations = torch.zeros(
-            segments,
-            horizon,
-            *obs_space.shape,
-            dtype=obs_dtype,
-            pin_memory=device == "cuda" and config["cpu_offload"],
-            device="cpu" if config["cpu_offload"] else device,
-        )
+        # A backend may keep the rollout observations itself (e.g. the compact Drive store); rows of
+        # (segment, step) samples then come from its load().
+        self.observation_store = getattr(vecenv, "observation_store", None)
+        self.observations = None
+        if self.observation_store is None:
+            self.observations = torch.zeros(
+                segments,
+                horizon,
+                *obs_space.shape,
+                dtype=obs_dtype,
+                pin_memory=device == "cuda" and config["cpu_offload"],
+                device="cpu" if config["cpu_offload"] else device,
+            )
+        elif config["use_rnn"] or (segments, horizon) != (self.observation_store.agents,
+                                                           self.observation_store.horizon):
+            raise pufferlib.APIUsageError("The backend observation store needs a feed-forward policy and one "
+                                          "segment per agent and horizon")
         self.actions = torch.zeros(
             segments,
             horizon,
@@ -546,6 +555,13 @@ class PuffeRL:
         profile.end()
         return self.stats
 
+    def load_observations(self, idx):
+        """Observation rows of flat (segment, step) sample indices, on the training device."""
+        if self.observation_store is not None:
+            return self.observation_store.load(idx)
+        flat = self.observations.reshape(-1, *self.observations.shape[2:])
+        return flat[idx.to(flat.device)].to(self.config["device"], non_blocking=True)
+
     @record
     def train(self):
         profile = self.profile
@@ -574,7 +590,9 @@ class PuffeRL:
             if torch.distributed.is_initialized():
                 min_valid_count = valid_count.clone()
                 torch.distributed.all_reduce(min_valid_count, op=torch.distributed.ReduceOp.MIN)
-            sample_size = min(self.minibatch_size, min_valid_count.item())
+            # One prioritized draw of the whole minibatch per optimizer step. Above max_minibatch_size it is
+            # processed in micro-batches whose gradients add up to the gradient of the whole minibatch.
+            sample_size = min(self.minibatch_size * self.accumulate_minibatches, min_valid_count.item())
             if sample_size == 0:
                 num_minibatches = 0
 
@@ -600,83 +618,201 @@ class PuffeRL:
             idx = pufferlib.pytorch.sample_priority_indices(prio_weights, sample_size)
             sampled_probs = prio_weights[idx] / prio_weights.sum()
             mb_prio = (valid_count * sampled_probs) ** -anneal_beta
-            mb_obs = self.observations.reshape(flat_count, *self.observations.shape[2:])[idx]
             mb_actions = self.actions.reshape(flat_count, *self.actions.shape[2:])[idx]
             mb_logprobs = self.logprobs.reshape(flat_count)[idx]
             mb_values = self.values.reshape(flat_count)[idx]
             mb_returns = advantages.reshape(flat_count)[idx] + mb_values
             mb_advantages = advantages.reshape(flat_count)[idx]
-            return advantages, idx, mb_prio, mb_obs, mb_actions, mb_logprobs, mb_values, mb_returns, mb_advantages
+            # Normalized over the whole minibatch, also when it is processed in micro-batches.
+            mb_advantages = mb_prio * (mb_advantages - mb_advantages.mean()) / (
+                mb_advantages.std(unbiased=mb_advantages.numel() > 1) + 1e-8)
+            return advantages, idx, mb_actions, mb_logprobs, mb_values, mb_returns, mb_advantages
+
+        def skip_reason(policy_loss_abs, value_loss_value):
+            if len(self.policy_loss_history) < 250 or len(self.value_loss_history) < 250:
+                return None
+            max_outlier = 5 if epoch > self.total_epochs * 0.1 else 20
+            policy_loss_max = max(self.policy_loss_history)
+            value_loss_max = max(self.value_loss_history)
+            if _is_loss_outlier(policy_loss_abs, policy_loss_max, max_outlier):
+                return f"|policy_loss| {policy_loss_abs:.6g} > {max_outlier}x rolling max {policy_loss_max:.6g}"
+            if _is_loss_outlier(value_loss_value, value_loss_max, max_outlier):
+                return f"value_loss {value_loss_value:.6g} > {max_outlier}x rolling max {value_loss_max:.6g}"
+            return None
 
         # The next minibatch depends only on values/ratios already written, not on the weights, so on
         # CUDA it is drawn while the CPU runs the optimizer step (same operations, same RNG order).
         overlap_draw = (not config["use_rnn"] and str(device).startswith("cuda")
-                        and self.accumulate_minibatches == 1 and not torch.distributed.is_initialized())
+                        and not torch.distributed.is_initialized())
         grad_norm_host = torch.empty(1, pin_memory=True) if overlap_draw else None
         drawn = None
 
+        def optimizer_step(last):
+            """Clip, step and clear the accumulated gradients. Returns the gradient norm."""
+            nonlocal drawn, grad_norm_steps
+            profile("learn", epoch)
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), config["max_grad_norm"])
+            if overlap_draw and not last:
+                grad_norm_host.copy_(grad_norm.reshape(1), non_blocking=True)
+                clipped = torch.cuda.Event()
+                clipped.record()
+                drawn = draw_minibatch()
+                clipped.synchronize()
+                grad_norm = grad_norm_host.item()
+            else:
+                grad_norm = grad_norm.item()
+            losses["grad_norm"] += grad_norm
+            grad_norm_steps += 1
+            if np.isfinite(grad_norm):
+                self.optimizer.step()
+            else:
+                print("Gradient is not finite, skipping parameter update!")
+            self.optimizer.zero_grad()
+
+        def train_step(step, steps):
+            """One optimizer step on one prioritized feed-forward minibatch, in micro-batches if it is large."""
+            nonlocal drawn
+            profile("train_misc", epoch, nest=True)
+            if drawn is None:
+                drawn = draw_minibatch()
+            advantages, idx, mb_actions, mb_logprobs, mb_values, mb_returns, mb_advantages = drawn
+            drawn = None
+            count = idx.numel()
+            # Whole-minibatch sums: policy, value, entropy and anchor losses, old/new approx KL, clip fraction, ratio.
+            totals = torch.zeros(8, device=device)
+            new_values = torch.empty(count, device=device)
+            for start in range(0, count, self.minibatch_size):
+                end = min(start + self.minibatch_size, count)
+                micro_idx = idx[start:end]
+                actions_in = mb_actions[start:end]
+
+                profile("train_copy", epoch)
+                mb_obs = self.load_observations(micro_idx)
+
+                profile("train_forward", epoch)
+                state = dict(action=actions_in, lstm_h=None, lstm_c=None)
+                with self.amp_context():
+                    logits, newvalue = self.policy(mb_obs, state)
+                    actions, newlogprob, entropy = pufferlib.pytorch.sample_logits(logits, action=actions_in)
+
+                profile("train_misc", epoch)
+                old_logprobs = mb_logprobs[start:end]
+                newlogprob = newlogprob.reshape(old_logprobs.shape)
+                logratio = newlogprob - old_logprobs
+                ratio = logratio.exp()
+                self.ratio.reshape(-1)[micro_idx] = ratio.detach()
+
+                # Losses are sums divided by the whole minibatch size: the micro-batch gradients add up to the
+                # gradient of the whole minibatch's mean losses.
+                adv = mb_advantages[start:end]
+                pg_loss1 = -adv * ratio
+                pg_loss2 = -adv * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
+                pg_loss = torch.max(pg_loss1, pg_loss2).sum() / count
+
+                returns = mb_returns[start:end]
+                values = mb_values[start:end]
+                newvalue = newvalue.view(returns.shape)
+                v_clipped = values + torch.clamp(newvalue - values, -vf_clip, vf_clip)
+                v_loss_unclipped = (newvalue - returns) ** 2
+                v_loss_clipped = (v_clipped - returns) ** 2
+                v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).sum() / count
+
+                entropy_loss = entropy.sum() / count
+
+                profile("train_anchor", epoch)
+                behavior_anchor_kl_div = newlogprob.new_zeros((), dtype=torch.float32)
+                if self.anchor_policy is not None:
+                    with torch.no_grad(), self.amp_context():
+                        regularizer_logits, _ = self.anchor_policy(mb_obs, state)
+                    behavior_anchor_kl_div = sum(
+                        pufferlib.pytorch.kl_div(p.float(), q.float()).sum() / count
+                        for p, q in zip(regularizer_logits, logits)
+                    )
+
+                profile("train_misc", epoch)
+                loss = (pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss
+                        + 0.001 * behavior_anchor_kl_div)
+                with torch.no_grad():
+                    totals += torch.stack([
+                        pg_loss.detach().float(), v_loss.detach().float(), entropy_loss.detach().float(),
+                        behavior_anchor_kl_div.detach().float(), (-logratio).sum().float() / count,
+                        ((ratio - 1) - logratio).sum().float() / count,
+                        ((ratio - 1.0).abs() > config["clip_coef"]).float().sum() / count, ratio.sum().float() / count,
+                    ])
+                new_values[start:end] = newvalue.detach().float()
+
+                profile("learn", epoch)
+                loss.backward()
+
+            profile("train_misc", epoch)
+            (policy_loss, value_loss, entropy_value, anchor_kl, old_approx_kl, approx_kl, clipfrac,
+             importance) = totals.tolist()
+            reason = skip_reason(abs(policy_loss), value_loss)
+            if reason is not None:
+                print(f"Skipping optimizer update at epoch {self.epoch}, minibatch {step}: {reason}", flush=True)
+                self.optimizer.zero_grad()
+                return advantages
+
+            # This breaks vloss clipping?
+            self.values.reshape(-1)[idx] = new_values
+
+            # Logging
+            losses["policy_loss"] += policy_loss / steps
+            losses["value_loss"] += value_loss / steps
+            losses["behavior_anchor_kl_div"] += anchor_kl / steps
+            losses["entropy"] += entropy_value / steps
+            losses["old_approx_kl"] += old_approx_kl / steps
+            losses["approx_kl"] += approx_kl / steps
+            losses["clipfrac"] += clipfrac / steps
+            losses["importance"] += importance / steps
+            self.policy_loss_history.append(abs(policy_loss))
+            self.value_loss_history.append(value_loss)
+
+            optimizer_step(step + 1 == steps)
+            return advantages
+
         # Keep the forward graph local to one minibatch. Skipped updates never run
         # backward(), so their saved activations must go out of scope before the next forward.
-        def train_minibatch(mb):
-            nonlocal drawn, grad_norm_steps
+        def train_recurrent_minibatch(mb):
             profile("train_misc", epoch, nest=True)
-
-            if not config["use_rnn"]:
-                if drawn is None:
-                    drawn = draw_minibatch()
-                (advantages, idx, mb_prio, mb_obs, mb_actions, mb_logprobs, mb_values, mb_returns,
-                 mb_advantages) = drawn
-                drawn = None
-            else:
-                shape = self.values.shape
-                advantages = torch.zeros(shape, device=device)
-                advantages = compute_puff_advantage(
-                    self.values,
-                    self.rewards,
-                    self.terminals,
-                    self.truncations,
-                    self.ratio,
-                    advantages,
-                    config["gamma"],
-                    config["gae_lambda"],
-                    config["vtrace_rho_clip"],
-                    config["vtrace_c_clip"],
-                )
+            shape = self.values.shape
+            advantages = torch.zeros(shape, device=device)
+            advantages = compute_puff_advantage(
+                self.values,
+                self.rewards,
+                self.terminals,
+                self.truncations,
+                self.ratio,
+                advantages,
+                config["gamma"],
+                config["gae_lambda"],
+                config["vtrace_rho_clip"],
+                config["vtrace_c_clip"],
+            )
 
             profile("train_copy", epoch)
-            if config["use_rnn"]:
-                adv = advantages.abs().sum(axis=1)
-                prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
-                prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
-                idx = pufferlib.pytorch.sample_priority_indices(prio_probs, self.minibatch_segments)
-                mb_prio = (self.segments * prio_probs[idx, None]) ** -anneal_beta
-                mb_obs = self.observations[idx]
-                mb_actions = self.actions[idx]
-                mb_logprobs = self.logprobs[idx]
-                mb_terminals = self.terminals[idx]
-                mb_truncations = self.truncations[idx]
-                mb_values = self.values[idx]
-                mb_returns = advantages[idx] + mb_values
-                mb_advantages = advantages[idx]
+            adv = advantages.abs().sum(axis=1)
+            prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
+            prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
+            idx = pufferlib.pytorch.sample_priority_indices(prio_probs, self.minibatch_segments)
+            mb_prio = (self.segments * prio_probs[idx, None]) ** -anneal_beta
+            mb_obs = self.observations[idx]
+            mb_actions = self.actions[idx]
+            mb_logprobs = self.logprobs[idx]
+            mb_terminals = self.terminals[idx]
+            mb_truncations = self.truncations[idx]
+            mb_values = self.values[idx]
+            mb_returns = advantages[idx] + mb_values
+            mb_advantages = advantages[idx]
 
             profile("train_forward", epoch)
-            if not config["use_rnn"]:
-                mb_obs = mb_obs.reshape(-1, *self.vecenv.single_observation_space.shape)
-
-            if config["use_rnn"]:
-                state = dict(
-                    action=mb_actions,
-                    lstm_h=self.initial_lstm_h[idx].unsqueeze(0),
-                    lstm_c=self.initial_lstm_c[idx].unsqueeze(0),
-                    terminals=mb_terminals,
-                    truncations=mb_truncations,
-                )
-            else:
-                state = dict(
-                    action=mb_actions,
-                    lstm_h=None,
-                    lstm_c=None,
-                )
+            state = dict(
+                action=mb_actions,
+                lstm_h=self.initial_lstm_h[idx].unsqueeze(0),
+                lstm_c=self.initial_lstm_c[idx].unsqueeze(0),
+                terminals=mb_terminals,
+                truncations=mb_truncations,
+            )
 
             with self.amp_context():
                 logits, newvalue = self.policy(mb_obs, state)
@@ -686,10 +822,7 @@ class PuffeRL:
             newlogprob = newlogprob.reshape(mb_logprobs.shape)
             logratio = newlogprob - mb_logprobs
             ratio = logratio.exp()
-            if config["use_rnn"]:
-                self.ratio[idx] = ratio.detach()
-            else:
-                self.ratio.reshape(-1)[idx] = ratio.detach()
+            self.ratio[idx] = ratio.detach()
 
             with torch.no_grad():
                 old_approx_kl = (-logratio).mean()
@@ -714,26 +847,11 @@ class PuffeRL:
 
             policy_loss_abs = abs(pg_loss.item())
             value_loss_value = v_loss.item()
-            if len(self.policy_loss_history) >= 250 and len(self.value_loss_history) >= 250:
-                max_outlier = 5 if epoch > self.total_epochs * 0.1 else 20
-                policy_loss_max = max(self.policy_loss_history)
-                value_loss_max = max(self.value_loss_history)
-                if _is_loss_outlier(policy_loss_abs, policy_loss_max, max_outlier):
-                    print(
-                        f"Skipping optimizer update at epoch {self.epoch}, minibatch {mb}: "
-                        f"|policy_loss| {policy_loss_abs:.6g} > {max_outlier}x rolling max {policy_loss_max:.6g}",
-                        flush=True
-                    )
-                    self.optimizer.zero_grad()
-                    return advantages
-                if _is_loss_outlier(value_loss_value, value_loss_max, max_outlier):
-                    print(
-                        f"Skipping optimizer update at epoch {self.epoch}, minibatch {mb}: "
-                        f"value_loss {value_loss_value:.6g} > {max_outlier}x rolling max {value_loss_max:.6g}",
-                        flush=True
-                    )
-                    self.optimizer.zero_grad()
-                    return advantages
+            reason = skip_reason(policy_loss_abs, value_loss_value)
+            if reason is not None:
+                print(f"Skipping optimizer update at epoch {self.epoch}, minibatch {mb}: {reason}", flush=True)
+                self.optimizer.zero_grad()
+                return advantages
 
             profile("train_anchor", epoch)
             behavior_anchor_kl_div = newlogprob.new_zeros((), dtype=torch.float32)
@@ -749,10 +867,7 @@ class PuffeRL:
             loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss + 0.001 * behavior_anchor_kl_div
 
             # This breaks vloss clipping?
-            if config["use_rnn"]:
-                self.values[idx] = newvalue.detach().float()
-            else:
-                self.values.reshape(-1)[idx] = newvalue.detach().float()
+            self.values[idx] = newvalue.detach().float()
 
             # Logging
             profile("train_misc", epoch)
@@ -771,28 +886,18 @@ class PuffeRL:
             profile("learn", epoch)
             loss.backward()
             if (mb + 1) % self.accumulate_minibatches == 0:
-                grad_norm = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), config["max_grad_norm"])
-                if overlap_draw and mb + 1 < num_minibatches:
-                    grad_norm_host.copy_(grad_norm.reshape(1), non_blocking=True)
-                    clipped = torch.cuda.Event()
-                    clipped.record()
-                    drawn = draw_minibatch()
-                    clipped.synchronize()
-                    grad_norm = grad_norm_host.item()
-                else:
-                    grad_norm = grad_norm.item()
-                losses["grad_norm"] += grad_norm
-                grad_norm_steps += 1
-                if np.isfinite(grad_norm):
-                    self.optimizer.step()
-                else:
-                    print("Gradient is not finite, skipping parameter update!")
-                self.optimizer.zero_grad()
+                optimizer_step(True)
 
             return advantages
 
-        for mb in range(num_minibatches):
-            advantages = train_minibatch(mb)
+        if config["use_rnn"]:
+            for mb in range(num_minibatches):
+                advantages = train_recurrent_minibatch(mb)
+        else:
+            steps = num_minibatches // self.accumulate_minibatches
+            for step in range(steps):
+                advantages = train_step(step, steps)
+            num_minibatches = steps
 
         # Reprioritize experience
         profile("train_misc", epoch)

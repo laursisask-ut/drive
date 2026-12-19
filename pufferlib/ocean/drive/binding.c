@@ -4,6 +4,7 @@
 static PyObject* vec_active_agent_positions(PyObject* self, PyObject* args);
 static PyObject* make_static_road_map(PyObject* self, PyObject* args);
 static PyObject* unique_crosswalk_areas(PyObject* self, PyObject* args);
+static PyObject* road_observation_tables(PyObject* self, PyObject* args);
 
 #define Env Drive
 #define MY_SHARED
@@ -14,7 +15,9 @@ static PyObject* unique_crosswalk_areas(PyObject* self, PyObject* args);
     {"create_static_road_map", make_static_road_map, METH_VARARGS, \
      "Take ownership of a StaticRoadEntity array and build a reusable road map"}, \
     {"unique_crosswalk_areas", unique_crosswalk_areas, METH_VARARGS, \
-     "Return the priority crosswalk count and area indices for XY points or setback segments (-1 if unsuitable)"}
+     "Return the priority crosswalk count and area indices for XY points or setback segments (-1 if unsuitable)"}, \
+    {"road_observation_tables", road_observation_tables, METH_VARARGS, \
+     "Copy the road observation tables of a static road map (see observation references in observation.h)"}
 #include "../env_binding.h"
 
 #define STATIC_ROAD_MAP_CAPSULE "puffer_drive.StaticRoadMap"
@@ -48,6 +51,57 @@ static PyObject* make_static_road_map(PyObject* self, PyObject* args) {
     PyObject* capsule = PyCapsule_New(map, STATIC_ROAD_MAP_CAPSULE, destroy_static_road_map_capsule);
     if (!capsule) release_static_road_map(map);
     return capsule;
+}
+
+static PyObject* copy_array(const void* data, npy_intp count, int typenum, size_t itemsize) {
+    PyObject* array = PyArray_SimpleNew(1, &count, typenum);
+    if (array && count) memcpy(PyArray_DATA((PyArrayObject*)array), data, (size_t)count * itemsize);
+    return array;
+}
+
+// Copies of everything needed to rebuild road tokens from observation references.
+static PyObject* road_observation_tables(PyObject* self, PyObject* args) {
+    PyObject* capsule;
+    if (!PyArg_ParseTuple(args, "O", &capsule)) return NULL;
+    StaticRoadMap* map = PyCapsule_GetPointer(capsule, STATIC_ROAD_MAP_CAPSULE);
+    if (!map) return NULL;
+    GridMap* grid = map->grid_map;
+    if (!grid || !grid->observation_offsets) {
+        PyErr_SetString(PyExc_ValueError, "Road map has no observation grid");
+        return NULL;
+    }
+    npy_intp cells = (npy_intp)grid->grid_cols * grid->grid_rows;
+    npy_intp segments = grid->observation_offsets[cells];
+    npy_intp spiral = grid->visible_offsets ? (npy_intp)(grid->visible_offsets[cells] < 0
+        ? ~grid->visible_offsets[cells] : grid->visible_offsets[cells]) : 0;
+    // Segment rows: mid_x, mid_y, length, attribute, dir_x, dir_y, type_feature (float32) and road index.
+    PyObject* seg = copy_array(grid->observation_segments, segments * 8, NPY_INT32, sizeof(int32_t));
+    PyObject* off = copy_array(grid->observation_offsets, cells + 1, NPY_INT32, sizeof(int32_t));
+    PyObject* vis_off = grid->visible_offsets ? copy_array(grid->visible_offsets, cells + 1, NPY_INT32, sizeof(int32_t))
+                                              : PyArray_ZEROS(1, (npy_intp[]){0}, NPY_INT32, 0);
+    PyObject* vis_seg = copy_array(grid->visible_segments, spiral, NPY_INT16, sizeof(int16_t));
+    int range = grid->vision_range;
+    PyObject* neighbors = copy_array(map->neighbor_offsets, (npy_intp)range * range * 2, NPY_INT32, sizeof(int32_t));
+    npy_intp roads = map->num_roads;
+    PyObject* light = PyArray_SimpleNew(1, &roads, NPY_INT32);
+    PyObject* off_type = PyArray_SimpleNew(1, &roads, NPY_INT32);
+    if (!seg || !off || !vis_off || !vis_seg || !neighbors || !light || !off_type) {
+        Py_XDECREF(seg); Py_XDECREF(off); Py_XDECREF(vis_off); Py_XDECREF(vis_seg);
+        Py_XDECREF(neighbors); Py_XDECREF(light); Py_XDECREF(off_type);
+        return NULL;
+    }
+    for (npy_intp i = 0; i < roads; i++) {
+        ((int32_t*)PyArray_DATA((PyArrayObject*)light))[i] = map->entities[i].traffic_light_idx;
+        ((int32_t*)PyArray_DATA((PyArrayObject*)off_type))[i] = map->entities[i].traffic_light_off_type;
+    }
+    return Py_BuildValue("{s:N,s:N,s:N,s:N,s:N,s:N,s:N,s:i,s:i,s:i,s:i,s:f,s:f,s:f,s:f,s:i}",
+        "segments", seg, "offsets", off, "visible_offsets", vis_off, "visible_segments", vis_seg,
+        "neighbor_offsets", neighbors, "traffic_light_idx", light, "traffic_light_off_type", off_type,
+        "cols", grid->grid_cols, "rows", grid->grid_rows, "vision_range", range,
+        "num_traffic_lights", map->num_traffic_lights,
+        "top_left_x", (double)grid->top_left_x, "top_left_y", (double)grid->top_left_y,
+        "bottom_right_x", (double)grid->bottom_right_x, "bottom_right_y", (double)grid->bottom_right_y,
+        "ref_words", OBS_REF_WORDS);
 }
 
 // A waiting position may move along this entire segment between generated maps.
@@ -469,6 +523,28 @@ static int my_init(Env* env, PyObject* args, PyObject* kwargs) {
     if (export_replay && Py_IsTrue(export_replay)) {
         env->export_replay_enabled = 1;
         env->replay_dir = unpack_str(kwargs, "replay_dir");
+    }
+
+    PyObject* refs = kwargs ? PyDict_GetItemString(kwargs, "obs_refs") : NULL;
+    if (refs && !Py_IsNone(refs)) {
+        if (!PyArray_Check(refs) || PyArray_TYPE((PyArrayObject*)refs) != NPY_INT32 ||
+                !PyArray_IS_C_CONTIGUOUS((PyArrayObject*)refs) || PyArray_NDIM((PyArrayObject*)refs) != 2 ||
+                PyArray_DIM((PyArrayObject*)refs, 1) != OBS_REF_WORDS || PyArray_DIM((PyArrayObject*)refs, 0) < 1) {
+            PyErr_SetString(PyExc_ValueError, "obs_refs must be a C-contiguous int32 array of shape (rows, OBS_REF_WORDS)");
+            return -1;
+        }
+        env->obs_refs = PyArray_DATA((PyArrayObject*)refs);
+        env->obs_ref_rows = (int)PyArray_DIM((PyArrayObject*)refs, 0);
+    }
+    PyObject* colors = kwargs ? PyDict_GetItemString(kwargs, "tl_colors") : NULL;
+    if (colors && !Py_IsNone(colors)) {
+        if (!PyArray_Check(colors) || PyArray_TYPE((PyArrayObject*)colors) != NPY_INT8 ||
+                !PyArray_IS_C_CONTIGUOUS((PyArrayObject*)colors) || PyArray_NDIM((PyArrayObject*)colors) != 1) {
+            PyErr_SetString(PyExc_ValueError, "tl_colors must be a C-contiguous 1D int8 array");
+            return -1;
+        }
+        env->tl_colors = PyArray_DATA((PyArrayObject*)colors);
+        env->tl_color_count = (int)PyArray_DIM((PyArrayObject*)colors, 0);
     }
 
     int init_steps = unpack(kwargs, "init_steps");

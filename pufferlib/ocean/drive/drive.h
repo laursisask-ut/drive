@@ -527,6 +527,12 @@ struct Drive {
     char* replay_dir;
     ReplayExportLog export_log;
     RoadObservationNeighborhood* observation_neighborhoods;
+    // Optional, owned by the caller: one OBS_REF_WORDS record per observation row, and the
+    // traffic-light colors those rows were written with (tl_color_count entries).
+    int32_t* obs_refs;
+    int obs_ref_rows;
+    int8_t* tl_colors;
+    int tl_color_count;
 };
 
 static int inside_exit_order(const ExitOrder* order, float x, float y) {
@@ -4197,8 +4203,23 @@ static inline bool drop_road_token(const RoadObservationSegment* seg, const Enti
     return (*rng >> 8) < rate * (1u << 24);
 }
 
-static int write_road_observations(Drive* env, const Entity* ego, RoadObservationNeighborhood* view, float* obs) {
+// Record road-list positions [first, first + count) in an observation reference bitmask.
+static inline void mark_road_positions(uint32_t* bits, int first, int count, int* overflow) {
+    if (!bits) return;
+    int last = first + count;
+    if (last > OBS_REF_BITS) {
+        *overflow = 1;
+        last = OBS_REF_BITS;
+    }
+    for (int p = first; p < last; p++)
+        bits[p >> 5] |= 1u << (p & 31);
+}
+
+// `bits` (optional) receives the positions in the cell's road list of every token written, in order.
+static int write_road_observations_tracked(Drive* env, const Entity* ego, RoadObservationNeighborhood* view,
+                                           float* obs, int* out_cell, uint32_t* bits, int* overflow) {
     int cell = getGridIndex(env, ego->x, ego->y);
+    *out_cell = cell;
     if (cell < 0) return 0;
     if (view->cell_key != cell + 1)
         fill_road_observation_neighborhood(env, cell, view);
@@ -4207,6 +4228,7 @@ static int write_road_observations(Drive* env, const Entity* ego, RoadObservatio
         ego->road_edge_detection_distance <= 0 && ego->centerline_detection_distance <= 0) {
         int count = view->count < MAX_ROAD_SEGMENT_OBSERVATIONS ? view->count : MAX_ROAD_SEGMENT_OBSERVATIONS;
         write_static_roads(view->segments, count, ego, obs);
+        mark_road_positions(bits, 0, count, overflow);
         return count;
     }
     uint32_t rng = dropout ? (uint32_t)rand() + 1u : 0;
@@ -4223,9 +4245,11 @@ static int write_road_observations(Drive* env, const Entity* ego, RoadObservatio
         }
         if (i != first) {
             write_static_roads(view->segments + first, i - first, ego, obs + 7 * written);
+            mark_road_positions(bits, first, i - first, overflow);
             written += i - first;
         }
         if (i == view->count || visible == MAX_ROAD_SEGMENT_OBSERVATIONS) break;
+        int position = i;
         const RoadObservationSegment* seg = &view->segments[i++];
         if (seg->type_feature != TRAFFIC_LIGHT_STOP_LINE - 4.0f) continue;
         const StaticRoadEntity* road = &env->static_road_entities[seg->road_idx];
@@ -4236,8 +4260,15 @@ static int write_road_observations(Drive* env, const Entity* ego, RoadObservatio
         float feature = color == TRAFFIC_LIGHT_OFF ? road->traffic_light_off_type - 4.0f : seg->type_feature;
         float attribute = color == TRAFFIC_LIGHT_OFF ? seg->attribute : traffic_light_observation_value(color);
         write_road_segment(ego, seg, attribute, feature, obs + 7 * written++);
+        mark_road_positions(bits, position, 1, overflow);
     }
     return written;
+}
+
+static inline int write_road_observations(Drive* env, const Entity* ego, RoadObservationNeighborhood* view,
+                                          float* obs) {
+    int cell, overflow = 0;
+    return write_road_observations_tracked(env, ego, view, obs, &cell, NULL, &overflow);
 }
 
 static inline void perturb_partner_motion(float* x, float* y, float* speed) {
@@ -4279,12 +4310,32 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
     float (*observations)[max_obs] = (float(*)[max_obs])env->observations;
     float row[max_obs];
     memset(row, 0, sizeof(row));
+    if (env->tl_colors) {
+        // The colors every traffic-light token below is written with.
+        for (int l = 0; l < env->tl_color_count; l++) {
+            int color = env->traffic_lights_enabled && env->traffic_light_states && l < env->num_traffic_lights
+                ? env->traffic_light_states[l].traffic_light_color : TRAFFIC_LIGHT_OFF;
+            env->tl_colors[l] = (int8_t)color;
+        }
+    }
+    if (env->obs_refs) {
+        // Rows that are not rewritten below describe an empty observation.
+        memset(env->obs_refs, 0, (size_t)env->obs_ref_rows * OBS_REF_WORDS * sizeof(int32_t));
+    }
     int previous_partners = 0, previous_roads = 0;
     for(int i = 0; i < env->active_agent_count; i++) {
         float* obs = row;
         Entity* ego_entity = &env->entities[env->active_agent_indices[i]];
         if (ego_entity->type > 3) {
             memset(observations[i], 0, (size_t)(env->active_agent_count - i) * max_obs * sizeof(float));
+            if (env->obs_refs) {
+                // An all-zero row: valid record with no cell, partners or roads.
+                for (int k = i; k < env->active_agent_count && k < env->obs_ref_rows; k++) {
+                    int32_t* ref = env->obs_refs + (size_t)k * OBS_REF_WORDS;
+                    ref[OBS_REF_CELL] = -1;
+                    ref[OBS_REF_INFO] = OBS_REF_VALID;
+                }
+            }
             break;
         }
 
@@ -4338,7 +4389,19 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
         obs_idx += remaining_partner_obs;
         RoadObservationNeighborhood* view = env->observation_neighborhoods
             ? &env->observation_neighborhoods[i] : &scratch;
-        int written = write_road_observations(env, ego_entity, view, &obs[obs_idx]);
+        int32_t* ref = env->obs_refs && i < env->obs_ref_rows ? env->obs_refs + (size_t)i * OBS_REF_WORDS : NULL;
+        int cell = -1, overflow = 0;
+        int written = write_road_observations_tracked(env, ego_entity, view, &obs[obs_idx], &cell,
+                                                      ref ? (uint32_t*)(ref + OBS_REF_HEADER_WORDS) : NULL,
+                                                      &overflow);
+        if (ref) {
+            memcpy(ref + OBS_REF_POSE, &ego_entity->x, sizeof(float));
+            memcpy(ref + OBS_REF_POSE + 1, &ego_entity->y, sizeof(float));
+            memcpy(ref + OBS_REF_POSE + 2, &ego_entity->heading_x, sizeof(float));
+            memcpy(ref + OBS_REF_POSE + 3, &ego_entity->heading_y, sizeof(float));
+            ref[OBS_REF_CELL] = cell;
+            ref[OBS_REF_INFO] = cars_seen | written << 8 | (overflow ? OBS_REF_OVERFLOW : 0) | OBS_REF_VALID;
+        }
         if (previous_roads > written)
             memset(obs + obs_idx + 7 * written, 0, (size_t)(previous_roads - written) * 7 * sizeof(float));
         previous_roads = written;

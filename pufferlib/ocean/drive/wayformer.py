@@ -166,6 +166,39 @@ def supported(model, observations):
     )
 
 
+def compact_begin(model, observations):
+    """First half of compact_forward for pipelined callers: queue the packing and an asynchronous copy of
+    its size, without waiting for the GPU. Pass the result to compact_end later."""
+    prepare_fn, _ = _compiled_functions()
+    compiled_packed = _compiled_packed
+    if not supported(model, observations):
+        from pufferlib.ocean.drive import wayformer_sm80
+
+        if not wayformer_sm80.supported(model, observations):
+            return None
+        compiled_packed = wayformer_sm80.compiled_packed
+    cu, maps, vehicles, info = prepare_fn(observations, model.encoder.ego_dim)
+    host = torch.empty(info.shape, dtype=info.dtype, pin_memory=True)
+    host.copy_(info, non_blocking=True)
+    ready = torch.cuda.Event()
+    ready.record()
+    return compiled_packed, cu, maps, vehicles, host, ready
+
+
+def compact_end(model, observations, begun):
+    """Second half: the same result as compact_forward(model, observations), observations unchanged since."""
+    _, dense = _compiled_functions()
+    if begun is None:
+        return dense(model, observations)
+    compiled_packed, cu, maps, vehicles, host, ready = begun
+    ready.synchronize()
+    total, holes = host.tolist()
+    if holes:
+        return dense(model, observations)
+    mode = "training" if torch.is_grad_enabled() else ("rollout" if model.decoder.seed.requires_grad else "anchor")
+    return compiled_packed(mode)(model, observations, cu, maps, vehicles, total)
+
+
 @torch.compiler.disable
 def compact_forward(model, observations):
     prepare_fn, dense = _compiled_functions()

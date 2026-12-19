@@ -13,8 +13,9 @@ import torch
 import torch.multiprocessing as mp
 
 import pufferlib.pytorch
-from pufferlib.ocean.drive.drive import Drive
+from pufferlib.ocean.drive.drive import Drive, road_observation_tables
 from pufferlib.ocean.drive.mapgen import agents_per_generated_map
+from pufferlib.ocean.drive.obs_store import CompactObservationStore, table_checksum
 
 
 def _cpu_list(path):
@@ -65,13 +66,20 @@ def _worker(pipe, core, env_kwargs, seed, arrays, shapes):
         torch.set_num_threads(1)
         random.seed(seed)
         np.random.seed(seed)
-        staging = pipe.recv()
+        staging, staging_refs, staging_colors, checksum = pipe.recv()
+        # Observation references are written next to the dense rows (observation.h). They are only
+        # meaningful with the learner's copy of the shared road table.
+        if table_checksum(road_observation_tables()) != checksum:
+            raise RuntimeError("Drive worker built a different road table than the learner")
         pinned = torch.empty(staging.shape, dtype=torch.float32, pin_memory=True)
+        pinned_refs = torch.empty(staging_refs.shape, dtype=torch.int32, pin_memory=True)
+        pinned_colors = torch.empty(staging_colors.shape, dtype=torch.int8, pin_memory=True)
         stream = torch.cuda.Stream(device=staging.device)
         buf = {key: np.frombuffer(arrays[key], dtype=dtype).reshape(shape)
                for key, (shape, dtype) in shapes.items()}
-        buf.update(observations=pinned.numpy(), masks=np.ones(staging.shape[0], dtype=bool))
-        env = Drive(**env_kwargs, buf=buf, seed=seed)
+        buf.update(observations=pinned.numpy(), obs_refs=pinned_refs.numpy(), tl_colors=pinned_colors.numpy(),
+                   masks=np.ones(staging.shape[0], dtype=bool))
+        env = Drive(**env_kwargs, buf=buf, seed=seed, observation_refs=True)
         _, info = env.reset(seed=seed)
         generation = 0
         while True:
@@ -79,6 +87,8 @@ def _worker(pipe, core, env_kwargs, seed, arrays, shapes):
             # the learner's context, so the learner casts the staged float32 rows to BF16 itself.
             with torch.cuda.stream(stream):
                 staging.copy_(pinned, non_blocking=True)
+                staging_refs.copy_(pinned_refs, non_blocking=True)
+                staging_colors.copy_(pinned_colors, non_blocking=True)
             stream.synchronize()
             pipe.send((generation, info))
             if pipe.recv() == "close":
@@ -121,10 +131,15 @@ class CudaDriveRollout:
         self.processes = []
         self.ready = {}
         self.generation = [0] * self.workers
-        self.offset = [0] * self.workers
+        self.offset = [0] * self.workers  # units of the current generation taken into forward batches
+        self.done = [0] * self.workers  # of those, units whose actions were handed back
         self.learner_cpus = None
         self.park_cpu = {}
         self.parked = None
+        self.horizon = cfg["bptt_horizon"]
+        self.store = None
+        # Compare rebuilt rows with the dense rows: "epoch" checks one forward batch per rollout, "all" every one.
+        self.store_check = os.environ.get("PUFFER_DRIVE_STORE_CHECK", "epoch")
 
     def async_reset(self, seed):
         ctx = mp.get_context("forkserver")
@@ -149,10 +164,23 @@ class CudaDriveRollout:
                 self.park_cpu = {w: cpu for w, cpu in enumerate(cores)}
         self.learner_cpus = os.sched_getaffinity(0)
         d, = self.single_observation_space.shape
-        self.inputs = torch.empty((self.batch_units, self.unit, d), device="cuda", dtype=torch.bfloat16)
-        self.indices = torch.empty((2, self.all_units), dtype=torch.int64, pin_memory=True)
-        self.aux = torch.empty((3, self.num_agents), dtype=torch.float32, pin_memory=True)
+        self.inputs = torch.empty((3, self.batch_units, self.unit, d), device="cuda", dtype=torch.bfloat16)
+        # Pinned host buffers and policy inputs per forward batch in the pipeline: one being prepared, one
+        # whose forward is queued and one whose actions are handed out (see collect).
+        self.slots = 3
+        self.indices = torch.empty((self.slots, 2, self.all_units), dtype=torch.int64, pin_memory=True)
+        self.aux = torch.empty((self.slots, 3, self.num_agents), dtype=torch.float32, pin_memory=True)
+        self.actions_pinned = None
         self.staging = torch.empty((self.workers, self.n, d), device="cuda", dtype=torch.float32)
+        tables = road_observation_tables()
+        lights = max(1, tables["num_traffic_lights"])
+        maps = self.n // agents_per_generated_map
+        self.staging_refs = torch.zeros((self.workers, self.n, tables["ref_words"]), device="cuda", dtype=torch.int32)
+        self.staging_colors = torch.zeros((self.workers, maps, lights), device="cuda", dtype=torch.int8)
+        # Rollout observations live in a compact store instead of a dense [agents, horizon, d] buffer.
+        self.store = CompactObservationStore(self.num_agents, self.horizon, agents_per_generated_map, tables)
+        self.observation_store = self.store
+        checksum = table_checksum(tables)
         shapes = {"rewards": ((self.n,), np.float32), "terminals": ((self.n,), np.bool_),
                   "truncations": ((self.n,), np.bool_), "actions": ((self.n, *self.single_action_space.shape), np.int32)}
         self.host = {key: [] for key in shapes}
@@ -170,11 +198,12 @@ class CudaDriveRollout:
                 self.processes.append(proc)
             self.worker_for = {c: w for w, c in enumerate(self.connections)}
             for w, c in enumerate(self.connections):
-                c.send(self.staging[w])
+                c.send((self.staging[w], self.staging_refs[w], self.staging_colors[w], checksum))
             print(f"Drive CUDA rollout: {self.workers} workers x {self.n // agents_per_generated_map} maps x "
                   f"{agents_per_generated_map} agents, forward batch {self.agents_per_batch}, worker H2D, "
                   f"workers on CPUs {cores}, learner on CPUs {sorted(self.learner_cpus)}"
-                  f"{'' if own_core else ' (parking)'}", flush=True)
+                  f"{'' if own_core else ' (parking)'}; compact observation store "
+                  f"{self.store.nbytes() / 2**30:.2f} GiB", flush=True)
         except BaseException:
             self.close()
             raise
@@ -215,16 +244,25 @@ class CudaDriveRollout:
             except OSError:
                 pass
 
-    def _take(self, end):
+    def _take(self, end, block=True):
+        """Spans (worker, first unit, units) of the next forward batch, or None if `block` is False and
+        the ready workers cannot fill it now."""
         # Pending map regeneration on one worker must not stall the other maps.
         # Workers remain in the same policy horizon and write their own time index.
         available = sum(self.units_per_worker - self.offset[w] for w in range(self.workers)
                         if self.generation[w] < end)
         units = min(self.batch_units, available)
+        if not units:
+            if block:
+                raise RuntimeError("No Drive units left for this horizon")
+            return None
         while True:
-            workers = [w for w in self.ready if self.generation[w] < end]
+            workers = [w for w in self.ready
+                       if self.generation[w] < end and self.offset[w] < self.units_per_worker]
             if sum(self.units_per_worker - self.offset[w] for w in workers) >= units:
                 break
+            if not block:
+                return None
             self._receive(True)
         # Give lagging trajectories priority and finish any split workers first.
         workers.sort(key=lambda w: (self.generation[w], self.offset[w] == 0))
@@ -238,81 +276,174 @@ class CudaDriveRollout:
                 break
         return spans
 
+    def _check_store(self, idx, tick, count, inputs):
+        """Rows rebuilt from the store must equal the dense rows just used for inference, bit for bit."""
+        agents = (idx[:, None] * self.unit + torch.arange(self.unit, device=idx.device)).reshape(-1)
+        samples = agents * self.horizon + tick.repeat_interleave(self.unit)
+        rebuilt = self.store.load(samples)
+        dense = inputs[:count].reshape(-1, inputs.size(-1))
+        if not torch.equal(rebuilt.view(torch.int16), dense.view(torch.int16)):
+            bad = (rebuilt.view(torch.int16) != dense.view(torch.int16)).any(1).nonzero()[:, 0]
+            row = bad[0].item()
+            cols = (rebuilt[row].view(torch.int16) != dense[row].view(torch.int16)).nonzero()[:, 0][:8].tolist()
+            raise RuntimeError(f"Compact observation store differs from the dense rows in {bad.numel()} of "
+                               f"{dense.size(0)} rows (agent {agents[row].item()}, columns {cols})")
+
+    def _prepare(self, learner, spans, start, slot, check):
+        """Stage 1 of a forward batch: metadata, store, policy inputs and the start of the policy forward."""
+        from pufferlib.ocean.drive.rollout_copy import copy_metadata
+        from pufferlib.ocean.drive.wayformer import compact_begin
+
+        profile, epoch = learner.profile, learner.epoch
+        count = sum(n for _, _, n in spans)
+        profile("eval_copy", epoch)
+        units = [w * self.units_per_worker + u for w, a, n in spans for u in range(a, a + n)]
+        ticks = [self.generation[w] - start for w, _, n in spans for _ in range(n)]
+        # This slot's previous batch finished (its actions were handed out), so the GPU no longer reads it.
+        indices = self.indices[slot, :, :count]
+        indices.numpy()[:] = (units, ticks)
+        host = self.aux[slot, :, :count*self.unit]
+        for row, key in enumerate(("rewards", "terminals", "truncations")):
+            np.concatenate([self.host[key][w][a*self.unit:(a+n)*self.unit] for w, a, n in spans],
+                           out=host[row].numpy(), casting="safe")
+        (rewards, terminals, truncations), (idx, tick) = copy_metadata(host, indices, self.staging.device)
+        # Inference rows (BF16) and the compact store in one pass over the staged rows.
+        inputs = self.inputs[slot]
+        self.store.store(self.staging.view(-1, self.staging.size(-1)),
+                         self.staging_refs.view(-1, self.staging_refs.size(-1)), idx, tick, self.unit,
+                         inputs.view(-1, inputs.size(-1)))
+        self.store.store_colors(self.staging_colors.view(-1, self.staging_colors.size(-1)), idx, tick, self.unit)
+        if check:
+            self._check_store(idx, tick, count, inputs)
+        # The first batch fills every slot. At the end of a horizon some
+        # workers finish early. Keep the input shape stable for Inductor
+        # and discard the old rows before drawing any actions. Wayformer
+        # is stateless and has no operations across scenes.
+        obs = inputs.flatten(0, 1)
+        begun = None
+        if self.split_forward(learner, obs):
+            # What the compiled policy_eval runs, in two halves: the host learns the packed size of this
+            # batch while the GPU still runs the previous batch's forward.
+            profile("eval_forward", epoch)
+            with learner.amp_context():
+                begun = compact_begin(learner.uncompiled_policy, obs)
+        for w, a, n in spans:
+            self.offset[w] += n
+        return dict(spans=spans, count=count, slot=slot, obs=obs, begun=begun, idx=idx, tick=tick,
+                    rewards=rewards, terminals=terminals, truncations=truncations)
+
+    def split_forward(self, learner, obs):
+        """True when the compiled policy_eval would run wayformer.compact_forward on these inputs."""
+        policy = learner.uncompiled_policy
+        return (learner.config["compile"] and getattr(policy, "compress_padding", False)
+                and type(policy).__name__ == "Wayformer" and obs.is_cuda and obs.size(0) >= 256)
+
+    def _forward(self, learner, batch):
+        """Stage 2: policy forward, actions, trajectory writes and the action copy to the host."""
+        from pufferlib.ocean.drive.wayformer import compact_end
+
+        profile, epoch = learner.profile, learner.epoch
+        count, obs, idx, tick = batch["count"], batch["obs"], batch["idx"], batch["tick"]
+        profile("eval_forward", epoch)
+        with learner.amp_context():
+            if self.split_forward(learner, obs):
+                logits, value = compact_end(learner.uncompiled_policy, obs, batch.pop("begun"))
+            else:
+                logits, value = learner.policy_eval(obs, {})
+            if count < self.batch_units:
+                size = count * self.unit
+                logits = tuple(head[:size] for head in logits)
+                value = value[:size]
+            action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+
+        profile("eval_copy", epoch)
+        fields = dict(actions=action, values=value.flatten(), logprobs=logprob,
+                      rewards=batch["rewards"].clamp(-1, 1), terminals=batch["terminals"],
+                      truncations=batch["truncations"])
+        for key, values in fields.items():
+            store = getattr(learner, key)
+            tail = store.shape[2:]
+            store.view(self.all_units, self.unit, self.horizon, *tail)[idx, :, tick] = (
+                values.reshape(count, self.unit, *tail).to(store.dtype))
+        if self.actions_pinned is None:
+            self.actions_pinned = torch.empty((self.slots, self.batch_units * self.unit, *action.shape[1:]),
+                                              dtype=action.dtype, pin_memory=True)
+        actions = self.actions_pinned[batch["slot"], :action.size(0)]
+        actions.copy_(action, non_blocking=True)
+        # Fences this batch's reads of the workers' GPU slots and of its pinned buffers.
+        finished = torch.cuda.Event()
+        finished.record()
+        batch.update(actions=actions, finished=finished)
+        for key in ("obs", "idx", "tick", "rewards", "terminals", "truncations"):
+            del batch[key]
+
+    def _finish(self, learner, batch):
+        """Stage 3: wait for a batch's actions and hand them to the workers."""
+        spans, count, actions = batch["spans"], batch["count"], batch["actions"]
+        profile, epoch = learner.profile, learner.epoch
+        profile("eval_copy", epoch)
+        batch["finished"].synchronize()
+        self.store.synced()
+        actions = actions.numpy()
+        profile("eval_misc", epoch)
+        self._park([w for w, a, n in spans if self.done[w] + n == self.units_per_worker])
+        cursor = 0
+        for w, a, n in spans:
+            end = cursor + n * self.unit
+            self.host["actions"][w][a*self.unit:(a+n)*self.unit] = actions[cursor:end]
+            cursor = end
+            if a == 0:
+                learner.record_env_infos(self.ready[w])
+            self.done[w] += n
+            if self.done[w] == self.units_per_worker:
+                self.done[w] = 0
+                self.offset[w] = 0
+                self.generation[w] += 1
+                del self.ready[w]
+                self.connections[w].send("step")
+        learner.global_step += count * self.unit
+
     @torch.no_grad()
     def collect(self, learner):
-        from pufferlib.ocean.drive.rollout_copy import copy_metadata, gather_observations
-
         profile, epoch = learner.profile, learner.epoch
         profile("eval", epoch)
         profile("env", epoch, nest=True)
         start = self.generation[0]
-        horizon = learner.config["bptt_horizon"]
-        total = self.all_units * horizon
+        end = start + self.horizon
+        total = self.all_units * self.horizon
         position = 0
-        while position < total:
-            profile("env", epoch)
-            self._receive(False)
-            spans = self._take(start + horizon)
-            count = sum(n for _, _, n in spans)
-
-            profile("eval_copy", epoch)
-            units = [w * self.units_per_worker + u for w, a, n in spans for u in range(a, a + n)]
-            ticks = [self.generation[w] - start for w, _, n in spans for _ in range(n)]
-            # Reuse pinned host buffers. The action copy below fences them and
-            # the worker staging rows before either can be overwritten.
-            indices = self.indices[:, :count]
-            indices.numpy()[:] = (units, ticks)
-            host = self.aux[:, :count*self.unit]
-            for row, key in enumerate(("rewards", "terminals", "truncations")):
-                np.concatenate([self.host[key][w][a*self.unit:(a+n)*self.unit] for w, a, n in spans],
-                               out=host[row].numpy(), casting="safe")
-            (rewards, terminals, truncations), (idx, tick) = copy_metadata(host, indices, self.staging.device)
-            inputs = self.inputs[:count]
-            gather_observations(self.staging, idx, tick, inputs, learner.observations)
-            # The first batch fills every slot. At the end of a horizon some
-            # workers finish early. Keep the input shape stable for Inductor
-            # and discard the old rows before drawing any actions. Wayformer
-            # is stateless and has no operations across scenes.
-            obs = self.inputs.flatten(0, 1)
-
-            profile("eval_forward", epoch)
-            with learner.amp_context():
-                logits, value = learner.policy_eval(obs, {})
-                if count < self.batch_units:
-                    size = count * self.unit
-                    logits = tuple(head[:size] for head in logits)
-                    value = value[:size]
-                action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
-
-            profile("eval_copy", epoch)
-            fields = dict(actions=action, values=value.flatten(), logprobs=logprob,
-                          rewards=rewards.clamp(-1, 1), terminals=terminals, truncations=truncations)
-            for key, batch in fields.items():
-                store = getattr(learner, key)
-                tail = store.shape[2:]
-                store.view(self.all_units, self.unit, horizon, *tail)[idx, :, tick] = (
-                    batch.reshape(count, self.unit, *tail).to(store.dtype))
-            # This synchronous action transfer also fences all reads from the workers' GPU slots.
-            actions = action.cpu().numpy()
-            cursor = 0
-            profile("eval_misc", epoch)
-            self._park([w for w, a, n in spans if self.offset[w] + n == self.units_per_worker])
-            for w, a, n in spans:
-                end = cursor + n * self.unit
-                self.host["actions"][w][a*self.unit:(a+n)*self.unit] = actions[cursor:end]
-                cursor = end
-                if a == 0:
-                    learner.record_env_infos(self.ready[w])
-                self.offset[w] += n
-                if self.offset[w] == self.units_per_worker:
-                    self.offset[w] = 0
-                    self.generation[w] += 1
-                    del self.ready[w]
-                    self.connections[w].send("step")
-            learner.global_step += count * self.unit
-            position += count
+        self.store.reset()
+        checked = self.store_check == "off"
+        # Up to three forward batches in flight. While the GPU runs the forward of `queued`, this thread
+        # prepares the next batch and hands out the actions of the batch before, so the GPU never waits
+        # for the host. A batch is never filled with units of a batch still in flight.
+        prepared = queued = None
+        slot = 0
+        while position < total or prepared is not None or queued is not None:
+            spans = None
+            if position < total:
+                profile("env", epoch)
+                self._receive(False)
+                spans = self._take(end, block=prepared is None and queued is None)
+            if spans is None:
+                # Nothing more is ready: advance the pipeline by one stage.
+                if prepared is not None:
+                    self._forward(learner, prepared)
+                if queued is not None:
+                    self._finish(learner, queued)
+                prepared, queued = None, prepared
+                continue
+            batch = self._prepare(learner, spans, start, slot, not checked)
+            checked = checked or self.store_check != "all"
+            slot = (slot + 1) % self.slots
+            position += batch["count"]
+            if prepared is not None:
+                self._forward(learner, prepared)
+            if queued is not None:
+                self._finish(learner, queued)
+            prepared, queued = batch, prepared
         self._unpark()
-        if any(self.offset) or any(g != start + horizon for g in self.generation):
+        if any(self.offset) or any(self.done) or any(g != end for g in self.generation):
             raise RuntimeError("Incomplete Drive trajectory")
         profile.end()
         return learner.stats

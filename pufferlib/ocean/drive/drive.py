@@ -8,7 +8,20 @@ import time
 import pufferlib
 from pufferlib.ocean.drive import binding
 from pufferlib.ocean.drive.mapgen import generate_map, agents_per_generated_map
-from pufferlib.ocean.drive.observation import ego_features
+from pufferlib.ocean.drive.observation import OBS_REF_WORDS, ego_features
+
+
+_road_tables = None
+
+
+def road_observation_tables():
+    """Road tables of the shared generated-map road network (cached; see binding.road_observation_tables)."""
+    global _road_tables
+    if _road_tables is None:
+        from pufferlib.ocean.drive.mapgen import get_shared_static_road_map
+
+        _road_tables = binding.road_observation_tables(get_shared_static_road_map()[2])
+    return _road_tables
 
 
 class Drive(pufferlib.PufferEnv):
@@ -40,7 +53,8 @@ class Drive(pufferlib.PufferEnv):
         seed=1,
         init_steps=0,
         artifact_dir=None,
-        replay_everything=False
+        replay_everything=False,
+        observation_refs=False,
     ):
         # env
         self.dt = dt
@@ -133,6 +147,17 @@ class Drive(pufferlib.PufferEnv):
         self.map_ids = map_ids
         self.num_envs = num_envs
         super().__init__(buf=buf)
+        # Observation references (observation.h): a compact record per row and the traffic-light colors per
+        # environment, written next to the dense observations. Only generated maps share one road table.
+        self.obs_refs = self.tl_colors = None
+        if observation_refs:
+            if not self.dynamic_map_generation:
+                raise ValueError("observation_refs requires generated maps")
+            lights = road_observation_tables()["num_traffic_lights"]
+            self.obs_refs = buf["obs_refs"] if buf and "obs_refs" in buf else np.zeros((num_agents, OBS_REF_WORDS), np.int32)
+            self.tl_colors = buf["tl_colors"] if buf and "tl_colors" in buf else np.zeros((num_envs, lights), np.int8)
+            if self.obs_refs.shape != (num_agents, OBS_REF_WORDS) or self.tl_colors.shape != (num_envs, lights):
+                raise ValueError("observation reference buffers do not match the environment")
         env_ids = []
         if artifact_dir is not None:
             replays_dir = os.path.join(artifact_dir, "replays", "0")
@@ -172,12 +197,18 @@ class Drive(pufferlib.PufferEnv):
                 init_steps=init_steps,
                 export_replay=export_replay,
                 replay_dir=replay_dir,
-                play_exactly_once=all_maps_exactly_once
+                play_exactly_once=all_maps_exactly_once,
+                **self._ref_buffers(i, cur, nxt),
             )
             env_ids.append(env_id)
 
         self.c_envs = binding.vectorize(*env_ids)
         self._pending_resample = False
+
+    def _ref_buffers(self, i, cur, nxt):
+        if self.obs_refs is None:
+            return {}
+        return dict(obs_refs=self.obs_refs[cur:nxt], tl_colors=self.tl_colors[i])
 
     def reset(self, seed=0):
         self._pending_resample = False
@@ -242,7 +273,8 @@ class Drive(pufferlib.PufferEnv):
                 control_non_vehicles=int(self.control_non_vehicles),
                 init_steps=self.init_steps,
                 export_replay=export_replay[i],
-                replay_dir=replay_dir
+                replay_dir=replay_dir,
+                **self._ref_buffers(i, cur, nxt),
             )
             env_ids.append(env_id)
         self.c_envs = binding.vectorize(*env_ids)
