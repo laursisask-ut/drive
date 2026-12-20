@@ -50,7 +50,10 @@ libc.calloc.restype = c_void_p
 libc.malloc.argtypes = (c_size_t,)
 libc.malloc.restype = c_void_p
 
-# MUST match the corresponding structs in drive.h!
+# Keep the queue length and struct layout in sync with entity.h.
+MAX_ACTION_DELAY_STEPS = 2
+
+
 class HiddenVehicle(Structure):
     _fields_ = [("entity_idx", c_int), ("until_timestep", c_int)]
 
@@ -138,6 +141,10 @@ class Entity(Structure):
         ("jerk_long", c_float),
         ("jerk_lat", c_float),
         ("acceleration_jerk", c_float),
+        ("brake_release_jerk", c_float),
+        ("acceleration_overshoot", c_float),
+        ("last_acceleration_command", c_float),
+        ("acceleration_peak", c_float),
         ("steering_angle", c_float),
         ("steering_rate", c_float),
         ("steering_jerk", c_float),
@@ -150,7 +157,7 @@ class Entity(Structure):
         ("acceleration_delay_steps", c_int),
         ("steering_delay_steps", c_int),
         ("action_queue_head", c_int),
-        ("action_queue", (c_float * 2) * 4),
+        ("action_queue", (c_float * 2) * (MAX_ACTION_DELAY_STEPS + 1)),
         ("ego_history_head", c_int),
         ("ego_history", (c_float * 7) * HISTORY_CAPACITY),
         ("hidden_vehicles", HiddenVehicle * 3),

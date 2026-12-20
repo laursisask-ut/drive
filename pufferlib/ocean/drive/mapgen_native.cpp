@@ -479,7 +479,9 @@ static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
     e.low_steering_rate_error = 0.01 * rng.uniform(0.8, 1.2);
     e.high_steering_rate_error = 0.1 * rng.uniform(0.8, 1.2);
     e.steering_jerk = rng.uniform(3.0, 4.0);
-    e.acceleration_jerk = rng.uniform(1.5, 3.0);
+    e.acceleration_jerk = rng.uniform(3.0, 5.0);
+    e.brake_release_jerk = rng.uniform(8.0, 12.0);
+    e.acceleration_overshoot = rng.uniform(0.0, 0.5);
     e.max_control_noise = rng.uniform(0.0, 0.1);
 }
 

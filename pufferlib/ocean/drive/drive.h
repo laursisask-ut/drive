@@ -65,7 +65,9 @@
 // Dynamics Models
 #define CLASSIC 0
 #define JERK 1
-#define DEFAULT_ACCELERATION_JERK 2.0f  // m/s³
+#define DEFAULT_ACCELERATION_JERK 4.0f  // m/s³
+#define DEFAULT_BRAKE_RELEASE_JERK 10.0f  // m/s³
+#define HARD_BRAKE_JERK (-8.0f)  // m/s³ for the -5 action
 #define DEFAULT_STEERING_JERK 3.0f  // rad/s²
 
 // collision state
@@ -1247,7 +1249,7 @@ static void clear_action_queue(const Drive* env, Entity* agent) {
 }
 
 static int sample_action_delay_steps(void) {
-    // Rejection avoids modulo bias, so each delay from 0 through 3 is equally likely.
+    // Rejection avoids modulo bias so all supported delays are equally likely.
     const unsigned int choices = MAX_ACTION_DELAY_STEPS + 1;
     const unsigned int limit = (unsigned int)RAND_MAX - ((unsigned int)RAND_MAX + 1u) % choices;
     unsigned int sample;
@@ -1319,8 +1321,12 @@ static inline void reset_dynamics(Entity* agent) {
     agent->a_lat = 0.0f;
     agent->jerk_long = 0.0f;
     agent->jerk_lat = 0.0f;
+    agent->last_acceleration_command = 0.0f;
+    agent->acceleration_peak = 0.0f;
     if (agent->acceleration_jerk <= 0.0f)
         agent->acceleration_jerk = DEFAULT_ACCELERATION_JERK;
+    if (agent->brake_release_jerk <= 0.0f)
+        agent->brake_release_jerk = DEFAULT_BRAKE_RELEASE_JERK;
     agent->steering_angle = 0.0f;
     agent->steering_rate = 0.0f;
     if (agent->steering_jerk <= 0.0f)
@@ -3430,44 +3436,57 @@ typedef struct {
 } RateStep;
 
 // For steering, integrate wheel rate to angle. For speed, integrate acceleration
-// to velocity. Leave enough room to bring the rate to zero at the target.
+// to velocity. Both change limits are positive magnitudes. Leave enough room
+// to bring the rate to zero at the target using the opposite limit.
 static inline RateStep integrate_limited_rate(float value, float rate, float target,
-                                              float max_rate, float a, float dt) {
+                                              float max_rate, float decrease, float increase, float dt) {
     if (dt <= 0.0f) return (RateStep){value, rate, 0.0f, 0.0f};
-    const float gap = target - value - rate * fabsf(rate) / (2.0f * a);
+    const float stop_limit = rate > 0.0f ? decrease : increase;
+    const float gap = target - value - rate * fabsf(rate) / (2.0f * stop_limit);
     const float distance = fabsf(gap);
     const float direction = copysignf(1.0f, gap);
     const float v = direction * rate;
+    const float rise = direction < 0.0f ? decrease : increase;
+    const float fall = direction < 0.0f ? increase : decrease;
 
     float desired = 0.0f;
     // Allow for roundoff when speed is reconstructed from the velocity components.
     float scale = fmaxf(1.0f, fmaxf(fabsf(value), fabsf(target)));
     bool on_braking_curve = distance <= 4.0f * FLT_EPSILON * scale;
-    if (!on_braking_curve && v + a * dt > 0.0f) {
+    if (!on_braking_curve && v + rise * dt > 0.0f) {
         float safe_rate;
         if (v * dt > distance) {
             // Braking to w then coasting advances the stopping point by
-            // w * (dt - (v-w)/a). Solve for w at the target.
-            float b = v - a * dt;
-            safe_rate = 0.5f * (b + sqrtf(b*b + 4.0f*a*distance));
-        } else {
+            // w * (dt - (v-w)/fall). Solve for w at the target.
+            float b = v - fall * dt;
+            safe_rate = 0.5f * (b + sqrtf(b*b + 4.0f*fall*distance));
+        } else if (rise == fall) {
             // Accelerating to w then coasting advances it by
             // w * (dt + v/a) - max(v,0)²/a, including a reversal through zero.
-            safe_rate = (a * distance + v * fmaxf(v, 0.0f)) / (a * dt + v);
+            safe_rate = (rise * distance + v * fmaxf(v, 0.0f)) / (rise * dt + v);
+        } else {
+            // Hard braking builds faster than it releases. Solve for w using
+            // w*dt - (w-v)²/(2*rise) + w²/(2*fall) = remaining speed change.
+            float b = rise * dt + v;
+            float c = rise * direction * (target - value) + 0.5f * v * v;
+            safe_rate = 2.0f * c / (b + sqrtf(b*b + 2.0f * (rise/fall - 1.0f) * c));
         }
         desired = direction * fminf(max_rate, safe_rate);
-        on_braking_curve = safe_rate <= max_rate && fabsf(desired - rate) <= a * dt;
+        float limit = desired < rate ? decrease : increase;
+        on_braking_curve = safe_rate <= max_rate && fabsf(desired - rate) <= limit * dt;
     }
 
-    // Choose one of -a, 0, +a. Once the requested rate is reached, hold it
+    // Choose one of -decrease, 0, +increase. Once the requested rate is reached, hold it
     // for the rest of this step. Integrate the ramp and the plateau exactly.
     float change = desired - rate;
+    float a = change < 0.0f ? decrease : increase;
     float acceleration = change == 0.0f ? 0.0f : copysignf(a, change);
     float ramp = fminf(dt, fabsf(change) / a);
     float next = fabsf(change) <= a * dt ? desired : rate + acceleration * dt;
     if (on_braking_curve) {
         // Integrate backwards from rest at the target to avoid rounding past it.
-        value = target - next * fabsf(next) / (2.0f * a);
+        float release = next > 0.0f ? decrease : increase;
+        value = target - next * fabsf(next) / (2.0f * release);
     } else {
         value += 0.5f * (rate + next) * ramp + next * (dt - ramp);
     }
@@ -3476,29 +3495,88 @@ static inline RateStep integrate_limited_rate(float value, float rate, float tar
 
 static inline void step_steering(Entity* agent, float target, float max_rate, float dt) {
     const float limit = agent->steering_jerk > 0.0f ? agent->steering_jerk : DEFAULT_STEERING_JERK;
-    // Apply noise to the speed limit before planning, so it cannot spoil braking.
     if (agent->max_control_noise > 0.0f) max_rate *= 1.0f + uniform_noise(agent->max_control_noise);
-    RateStep step = integrate_limited_rate(agent->steering_angle, agent->steering_rate, target, max_rate, limit, dt);
+    RateStep step = integrate_limited_rate(agent->steering_angle, agent->steering_rate, target, max_rate, limit, limit, dt);
     agent->steering_angle = step.value;
     agent->steering_rate = step.rate;
 }
 
-static inline float step_acceleration(Entity* agent, float speed, float command, bool reversing,
-                                      float dt, float* travel) {
-    const float jerk = agent->acceleration_jerk > 0.0f ? agent->acceleration_jerk : DEFAULT_ACCELERATION_JERK;
+static inline float acceleration_limit(const Entity* agent) {
+    return 9.81 * (agent->friction_coefficient == 0.0f ? 1.0f : agent->friction_coefficient);
+}
+
+static inline float integrate_acceleration_interval(Entity* agent, float speed, float command, bool reversing,
+                                                   float decrease, float jerk, float dt, float* travel) {
     const float low = reversing ? -MAX_REVERSE_SPEED : 0.0f;
     const float high = reversing ? 0.0f : vehicle_max_speed(agent);
     // Follow the requested acceleration until it must taper off to respect the speed bounds.
     const float target = command < 0.0f ? low : high;
-    RateStep step = integrate_limited_rate(clip(speed, low, high), agent->a_long, target, fabsf(command), jerk, dt);
+    RateStep step = integrate_limited_rate(clip(speed, low, high), agent->a_long, target, fabsf(command), decrease, jerk, dt);
     float next_speed = clip(step.value, low, high);
     // Integrate speed backwards from the endpoint, accounting for the linear acceleration ramp.
     float distance = next_speed * dt - 0.5f * step.rate * dt * dt
                    + (step.rate - agent->a_long) * step.ramp * step.ramp / 6.0f;
-    *travel = clip(distance, low * dt, high * dt);
+    *travel += clip(distance, low * dt, high * dt);
     agent->jerk_long = step.change_rate;
     agent->a_long = step.rate;
     return next_speed;
+}
+
+static inline float step_acceleration(Entity* agent, float speed, float command, bool reversing,
+                                      bool hard_braking, float dt, float* travel) {
+    const float jerk = agent->acceleration_jerk > 0.0f ? agent->acceleration_jerk : DEFAULT_ACCELERATION_JERK;
+    const float decrease = hard_braking ? -HARD_BRAKE_JERK : jerk;
+    const float limit = acceleration_limit(agent);
+    const float request = clip(noisy_acceleration(agent, command), -limit, limit);
+
+    // Only a new command to speed up can start an overshoot, including in reverse.
+    // Noise, holding the command and returning from the peak must not restart it.
+    if (command != agent->last_acceleration_command) {
+        agent->last_acceleration_command = command;
+        agent->acceleration_peak = 0.0f;
+        const bool accelerating = reversing ? command < 0.0f && request < agent->a_long
+                                            : command > 0.0f && request > agent->a_long;
+        if (accelerating && agent->acceleration_overshoot > 0.0f) {
+            const float ramp_jerk = reversing ? -decrease : jerk;
+            agent->acceleration_peak = clip(request + ramp_jerk * agent->acceleration_overshoot, -limit, limit);
+        }
+    }
+
+    *travel = 0.0f;
+    float remaining = dt;
+    float initial_jerk = 0.0f;
+    // Release only to zero. A positive request then builds at the normal jerk,
+    // even when both phases occur within the same simulation step.
+    if (agent->a_long < 0.0f && command >= 0.0f) {
+        const float release = agent->brake_release_jerk > 0.0f ? agent->brake_release_jerk : DEFAULT_BRAKE_RELEASE_JERK;
+        const float time_to_zero = -agent->a_long / release;
+        const float ramp = fminf(remaining, time_to_zero);
+        speed = integrate_acceleration_interval(agent, speed, 0.0f, reversing, decrease, release, ramp, travel);
+        if (time_to_zero <= remaining) agent->a_long = 0.0f;
+        initial_jerk = agent->jerk_long;
+        remaining -= ramp;
+    }
+
+    // Integrate up to the overshoot peak, then return to the requested acceleration.
+    const float peak = agent->acceleration_peak;
+    if (remaining > 0.0f && peak != 0.0f) {
+        const float ramp_jerk = peak > 0.0f ? jerk : -decrease;
+        const float time_to_peak = (peak - agent->a_long) / ramp_jerk;
+        const float ramp = fminf(remaining, time_to_peak);
+        speed = integrate_acceleration_interval(agent, speed, peak, reversing, decrease, jerk, ramp, travel);
+        if (time_to_peak <= remaining || agent->a_long == peak || agent->jerk_long != ramp_jerk)
+            agent->acceleration_peak = 0.0f;
+        if (remaining == dt) initial_jerk = agent->jerk_long;
+        remaining -= ramp;
+    }
+    if (remaining > 0.0f)
+        speed = integrate_acceleration_interval(agent, speed, request, reversing, decrease, jerk, remaining, travel);
+    if (remaining < dt) {
+        agent->jerk_long = initial_jerk;
+        *travel = clip(*travel, reversing ? -MAX_REVERSE_SPEED * dt : 0.0f,
+                       reversing ? 0.0f : vehicle_max_speed(agent) * dt);
+    }
+    return speed;
 }
 
 static inline bool can_reverse(const Drive* env, const Entity* agent) {
@@ -3577,7 +3655,8 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         }
         // Check the delayed command before its shift and friction. Braking to a stop
         // still counts as hard braking while moving.
-        bool hard_braking_at_rest = speed_squared == 0.0f && acceleration == ACCELERATION_VALUES[0];
+        bool hard_braking = acceleration == ACCELERATION_VALUES[0];
+        bool hard_braking_at_rest = speed_squared == 0.0f && hard_braking;
         if (!can_reverse(env, agent)) {
             agent->reverse_steps = 0;
         } else if (agent->reverse_steps < REVERSE_ENGAGE_STEPS) {
@@ -3586,7 +3665,12 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         bool reversing = agent->reverse_steps == REVERSE_ENGAGE_STEPS;
         if (reversing && acceleration < 0.0f) acceleration = -1.0f;
         else acceleration += acceleration_shift;
-        acceleration = noisy_acceleration(agent, acceleration);
+        float travel;
+        float new_speed = step_acceleration(agent, reversing ? -speed : speed, acceleration,
+                                            reversing, hard_braking, env->dt, &travel);
+        acceleration = agent->a_long;
+        if (reversing && new_speed == 0.0f) agent->reverse_steps = 0;
+        env->logs[action_idx].avg_distance_driven_per_agent += fabsf(travel);
 
         step_steering(agent, steering, classic_steering_rate_limit(agent, steering), env->dt);
         // Apply the grip limit below only to the curvature used for motion.
@@ -3597,23 +3681,10 @@ void move_dynamics(Drive* env, int action_idx, int agent_idx){
         float y = agent->y;
         float heading = agent->heading;
 
-        float friction_coefficient = agent->friction_coefficient;
-        if (agent->friction_coefficient == 0.0f) friction_coefficient = 1.0f;
-
-        float max_acceleration = 9.81 * friction_coefficient;
-        if (acceleration > max_acceleration) acceleration = max_acceleration;
-        if (acceleration < -max_acceleration) acceleration = -max_acceleration;
-
-        float travel;
-        float new_speed = step_acceleration(agent, reversing ? -speed : speed, acceleration,
-                                            reversing, env->dt, &travel);
-        acceleration = agent->a_long;
-        if (reversing && new_speed == 0.0f) agent->reverse_steps = 0;
-        env->logs[action_idx].avg_distance_driven_per_agent += fabsf(travel);
-
         // Compute yaw rate
         float beta = tanh(.5*tanf(steering));
 
+        float max_acceleration = acceleration_limit(agent);
         float max_lateral_acceleration = sqrtf(fmaxf(0.0f, max_acceleration*max_acceleration-acceleration*acceleration));
         float a_lat = new_speed * new_speed * cosf(beta)*tanf(steering) / agent->wheelbase;
         if (fabsf(a_lat) > max_lateral_acceleration) {

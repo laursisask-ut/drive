@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include "observation.h"
 
-#define MAX_ACTION_DELAY_STEPS 3
+#define MAX_ACTION_DELAY_STEPS 2
 #define ACTION_QUEUE_CAPACITY (MAX_ACTION_DELAY_STEPS + 1)
 #define MAX_AGENTS 16384  // 5120 policy vehicles + 2048 parked + 8192 pedestrians + 1024 obstacles.
 #define MAX_HIDDEN_VEHICLES 3
@@ -109,6 +109,10 @@ struct Entity {
     float jerk_long;          // Applied longitudinal jerk command (m/s³).
     float jerk_lat;
     float acceleration_jerk;  // CLASSIC longitudinal jerk limit (m/s³).
+    float brake_release_jerk; // Positive jerk up to zero acceleration when releasing the brake (m/s³).
+    float acceleration_overshoot; // Extra ramp time when speeding up (s). Zero disables it.
+    float last_acceleration_command;  // Delayed command before per-step noise (m/s²).
+    float acceleration_peak;  // Signed target during the extra ramp, zero when inactive.
 
     float steering_angle;
     float steering_rate;      // Current front wheel angular velocity (rad/s).
