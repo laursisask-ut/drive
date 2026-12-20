@@ -77,8 +77,8 @@
 #define RED_TRAFFIC_LIGHT_CROSSED 3
 
 #define SAFETY_MIN_SPEED 2.0f
-#define SAFETY_TIME_SECONDS 1.0f
-#define SAFETY_CLEARANCE 0.1f
+#define SAFETY_TIME_SECONDS 2.0f
+#define SAFETY_CLEARANCE 0.2f
 #define SAFETY_COLLISION_FRACTION 0.01f
 
 // Metrics array indices
@@ -4111,7 +4111,8 @@ static void apply_safety_penalties(Drive* env, ActorObservationGrid* actor_grid)
         const ActorObservationPartners* partners = visible_observation_actors(env, actor_grid, agent_slot);
         if (!partners->count) continue;
         float speed = sqrtf(speed_squared);
-        int ttc_violation = 0, lateral_violation = 0;
+        float ttc_violation = 0;
+        int lateral_violation = 0;
         for (int j = 0; j < partners->count; j++) {
             int other_idx = partners->indices[j];
             if (observation_actor_is_hidden(ego, other_idx, env->timestep)) continue;
@@ -4125,11 +4126,7 @@ static void apply_safety_penalties(Drive* env, ActorObservationGrid* actor_grid)
                 vehicle_clearance_squared(ego, other) < SAFETY_CLEARANCE * SAFETY_CLEARANCE) {
                 lateral_violation = 1;
             }
-            // Either car can turn: relative world-axis velocity is not a safe
-            // rejection bound. Their total travel distance is conservative.
-            if (ttc_violation && lateral_violation)
-                break;
-            if (ttc_violation || actor->type != VEHICLE)
+            if (actor->type != VEHICLE)
                 continue;
             float travel = SAFETY_TIME_SECONDS * (speed + actor->travel_speed);
             if (dx <= extent + travel && dy <= extent + travel && !vehicle_approaches_from_behind(ego, other)) {
@@ -4151,7 +4148,7 @@ static void apply_safety_penalties(Drive* env, ActorObservationGrid* actor_grid)
                 }
                 float ttc = vehicle_time_to_collision(env, ego, ego_path, other, other_path,
                                                       SAFETY_TIME_SECONDS);
-                if (ttc <= SAFETY_TIME_SECONDS) ttc_violation = 1;
+                if (ttc <= SAFETY_TIME_SECONDS) ttc_violation = fmaxf(ttc_violation, SAFETY_TIME_SECONDS - ttc);
             }
         }
         float reward = -(ttc_violation + lateral_violation) * SAFETY_COLLISION_FRACTION *
