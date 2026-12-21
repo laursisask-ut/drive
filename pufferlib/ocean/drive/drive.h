@@ -19,6 +19,7 @@
 #include <lz4.h>
 #include "entity.h"
 #include "tartu_traffic_lights.h"
+#include "tartu_virtual_stop_lines.h"
 
 // Entity Types
 #define NONE 0
@@ -424,6 +425,13 @@ struct GridMap {
     int16_t* visible_segments;
 };
 
+// Reward-only geometry. Keep these out of the road grid, observations and replays.
+typedef struct {
+    float x[2], y[2];
+    float xmin, xmax, ymin, ymax;
+    int lights[MAX_VIRTUAL_STOP_LINE_LIGHTS], num_lights;
+} VirtualStopLine;
+
 // Immutable geometry and spatial indices shared by environments. Each environment
 // (and the Python map owner, when present) holds one reference. Traffic-light
 // colors and timers belong to Drive, never to this shared map.
@@ -432,6 +440,9 @@ typedef struct StaticRoadMap {
     int num_roads;
     int num_traffic_lights;
     StaticRoadEntity* entities;
+    VirtualStopLine* virtual_stop_lines;
+    int num_virtual_stop_lines;
+    float max_virtual_width;
     GridMap* grid_map;
     int* neighbor_offsets;
     Graph* topology_graph;
@@ -1035,6 +1046,7 @@ static void free_grid_map(GridMap* grid) {
 static void release_static_road_map(StaticRoadMap* map) {
     if (!map || --map->ref_count > 0) return;
     free_static_road_entities(map->entities, map->num_roads);
+    free(map->virtual_stop_lines);
     free_grid_map(map->grid_map);
     free(map->neighbor_offsets);
     freeTopologyGraph(map->topology_graph);
@@ -1795,6 +1807,8 @@ fallback:
     free(offsets);
 }
 
+static void bind_virtual_stop_lines(StaticRoadMap* map);
+
 // Takes ownership of roads and their coordinate arrays. The initial reference
 // belongs to the caller; environments acquire additional references on attach.
 static StaticRoadMap* create_static_road_map(StaticRoadEntity* roads, int num_roads) {
@@ -1807,6 +1821,7 @@ static StaticRoadMap* create_static_road_map(StaticRoadEntity* roads, int num_ro
             map->num_traffic_lights = roads[i].traffic_light_idx + 1;
         }
     }
+    if (map->num_traffic_lights) bind_virtual_stop_lines(map);
     Drive builder = {0};
     builder.static_road_entities = roads;
     builder.num_roads = num_roads;
@@ -2440,6 +2455,54 @@ static int stop_line_overlaps_vehicle(const StaticRoadEntity* line, const Entity
     return 0;
 }
 
+static bool entered_stop_line(const StaticRoadEntity* line, const Entity* agent,
+                              float cosine, float sine, const float* previous_pose) {
+    return stop_line_overlaps_vehicle(line, agent, agent->x, agent->y, cosine, sine) &&
+           !stop_line_overlaps_vehicle(line, agent, agent->prev_x, agent->prev_y,
+                                       previous_pose[2], previous_pose[3]);
+}
+
+// Read the real phase columns after yellow transitions and scripted overrides.
+// A red on any movement closes the bypass, even if another movement has green.
+static int virtual_stop_line_color(const Drive* env, const VirtualStopLine* line) {
+    if (!env->traffic_lights_enabled || !env->traffic_light_states) return TRAFFIC_LIGHT_OFF;
+    int color = TRAFFIC_LIGHT_GREEN;
+    for (int i = 0; i < line->num_lights; i++) {
+        int source = env->traffic_light_states[line->lights[i]].traffic_light_color;
+        if (source == TRAFFIC_LIGHT_RED) return TRAFFIC_LIGHT_RED;
+        if (source == TRAFFIC_LIGHT_OFF || color == TRAFFIC_LIGHT_GREEN) color = source;
+    }
+    return color;
+}
+
+static bool crossed_virtual_red_light(const Drive* env, const Entity* agent, float cosine, float sine,
+                                      const float* previous_pose, float xmin, float xmax, float ymin, float ymax) {
+    const StaticRoadMap* map = env->static_road_map;
+    if (!map || !map->num_virtual_stop_lines || !env->traffic_lights_enabled) return false;
+
+    // Lines are sorted by xmin. A divided road can put the opposing lanes
+    // well outside the real bar's collision neighborhood.
+    int lo = 0, hi = map->num_virtual_stop_lines;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (map->virtual_stop_lines[mid].xmin < xmin - map->max_virtual_width) lo = mid + 1;
+        else hi = mid;
+    }
+    for (int i = lo; i < map->num_virtual_stop_lines; i++) {
+        VirtualStopLine* bar = &map->virtual_stop_lines[i];
+        if (bar->xmin > xmax) break;
+        if (bar->xmax < xmin || bar->ymax < ymin || bar->ymin > ymax) continue;
+        // The right normal points into the junction. Traffic legally exiting
+        // along the opposing lane must be free to cross in the other direction.
+        float nx = bar->y[1] - bar->y[0], ny = bar->x[0] - bar->x[1];
+        if ((agent->x - agent->prev_x) * nx + (agent->y - agent->prev_y) * ny <= 0) continue;
+        if (virtual_stop_line_color(env, bar) != TRAFFIC_LIGHT_RED) continue;
+        StaticRoadEntity line = {.array_size = 2, .traj_x = bar->x, .traj_y = bar->y};
+        if (entered_stop_line(&line, agent, cosine, sine, previous_pose)) return true;
+    }
+    return false;
+}
+
 // Evaluation-only geometry: never enters observations, collisions or rewards.
 static void update_eval_traffic_light_lines(Drive* env) {
     if (env->eval_traffic_light_violation || !env->traffic_lights_enabled) return;
@@ -2561,9 +2624,7 @@ static void compute_road_metrics_cached(Drive* env, int agent_idx, RoadMetricNei
         float* end = seg->end;
         if (seg->type == TRAFFIC_LIGHT_STOP_LINE && env->traffic_lights_enabled && road_traffic_light_color(env, entity) == TRAFFIC_LIGHT_RED) {
             // Test entry into the whole line, regardless of its previous color.
-            if (stop_line_overlaps_vehicle(entity, agent, agent->x, agent->y, cos_heading, sin_heading) &&
-                !stop_line_overlaps_vehicle(entity, agent, agent->prev_x, agent->prev_y,
-                                           previous_pose[2], previous_pose[3])) {
+            if (entered_stop_line(entity, agent, cos_heading, sin_heading, previous_pose)) {
                 collided = RED_TRAFFIC_LIGHT_CROSSED;
             }
         }
@@ -2635,6 +2696,11 @@ static void compute_road_metrics_cached(Drive* env, int agent_idx, RoadMetricNei
                 closest_lane_geometry_idx = seg->segment;
             }
         }
+    }
+
+    if (collided == NO_COLLISION && crossed_virtual_red_light(env, agent, cos_heading, sin_heading,
+                                                             previous_pose, min_x, max_x, min_y, max_y)) {
+        collided = RED_TRAFFIC_LIGHT_CROSSED;
     }
 
     // check if aligned with closest lane and set current lane
@@ -2923,6 +2989,46 @@ static int64_t legacy_traffic_light_id(const StaticRoadEntity* road) {
         if (first_a || first_b || last_a || last_b) partial = partial ? -1 : bar->osm_id;
     }
     return partial > 0 ? partial : 0;
+}
+
+// Resolve OSM IDs to the map's existing light ordinals once. Each environment
+// sharing this map keeps its own colors and timers for these same ordinals.
+static void bind_virtual_stop_lines(StaticRoadMap* map) {
+    int* ids = calloc(map->num_traffic_lights, sizeof(*ids));
+    if (!ids) RAISE_MEMORY_ERROR();
+    for (int i = 0; i < map->num_roads; i++) {
+        const StaticRoadEntity* road = &map->entities[i];
+        if (road->type != TRAFFIC_LIGHT_STOP_LINE || ids[road->traffic_light_idx]) continue;
+        ids[road->traffic_light_idx] = road->stop_line_id ? road->stop_line_id : legacy_traffic_light_id(road);
+    }
+
+    enum { COUNT = sizeof(tartu_virtual_stop_lines) / sizeof(*tartu_virtual_stop_lines) };
+    map->virtual_stop_lines = calloc(map->num_traffic_lights < COUNT ? map->num_traffic_lights : COUNT,
+                                     sizeof(*map->virtual_stop_lines));
+    if (!map->virtual_stop_lines) RAISE_MEMORY_ERROR();
+    for (int i = 0; i < COUNT; i++) {
+        const TartuVirtualStopLine* source = &tartu_virtual_stop_lines[i];
+        VirtualStopLine line = {0};
+        for (int j = 0; j < MAX_VIRTUAL_STOP_LINE_LIGHTS && source->stop_line_ids[j]; j++) {
+            for (int k = 0; k < map->num_traffic_lights; k++) {
+                if (ids[k] != source->stop_line_ids[j]) continue;
+                line.lights[line.num_lights++] = k;
+                break;
+            }
+        }
+        if (!line.num_lights) continue;
+        line.x[0] = source->ax;
+        line.y[0] = source->ay;
+        line.x[1] = source->bx;
+        line.y[1] = source->by;
+        line.xmin = fminf(source->ax, source->bx);
+        line.xmax = fmaxf(source->ax, source->bx);
+        line.ymin = fminf(source->ay, source->by);
+        line.ymax = fmaxf(source->ay, source->by);
+        map->max_virtual_width = fmaxf(map->max_virtual_width, line.xmax - line.xmin);
+        map->virtual_stop_lines[map->num_virtual_stop_lines++] = line;
+    }
+    free(ids);
 }
 
 static void bind_traffic_light_controllers(Drive* env) {
