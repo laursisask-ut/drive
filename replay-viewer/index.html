@@ -8,8 +8,12 @@
   body { margin: 0; background: #10171e; color: #dce5ed; font: 13px system-ui, sans-serif; }
   canvas { display: block; width: 100vw; height: 100dvh; cursor: grab; touch-action: none; }
   canvas:active { cursor: grabbing; }
-  #controls { position: fixed; bottom: 12px; left: 12px; right: 12px; display: flex; align-items: center;
+  #controls, #tracking:not([hidden]) { position: fixed; left: 12px; display: flex; align-items: center;
     gap: 8px; padding: 10px; background: #1b2631ee; border: 1px solid #354553; border-radius: 8px; }
+  #controls { bottom: 12px; right: 12px; }
+  #tracking { top: 12px; }
+  #speed { display: inline-block; min-width: 85px; text-align: center; color: #ffce58;
+    font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
   button, select { background: #263543; color: inherit; border: 1px solid #485a69; border-radius: 4px;
     padding: 6px 10px; font: inherit; cursor: pointer; }
   button:hover { background: #354b5d; }
@@ -24,8 +28,17 @@
     #frame { flex: 1; min-width: 70px; }
   }
 </style>
-<canvas id="canvas" aria-label="Replay map. Drag to pan, scroll to zoom."></canvas>
+<canvas id="canvas" aria-label="Replay map. Click a vehicle to follow it, drag to pan, scroll to zoom."></canvas>
 <div id="message" role="status">Loading replay.bin…</div>
+<div id="tracking" hidden>
+  <select id="vehicle" aria-label="Follow vehicle" title="Choose a vehicle or click one on the map">
+    <option value="-1">Follow vehicle…</option>
+  </select>
+  <span id="details" hidden>
+    <output id="speed" aria-label="Vehicle speed" aria-live="off"></output>
+    <button id="stop" aria-label="Stop following" title="Stop following (Esc)">×</button>
+  </span>
+</div>
 <div id="controls">
   <button id="play" disabled title="Play / pause (Space)">Play</button>
   <input id="timeline" disabled type="range" min="0" max="0" value="0" step="1" aria-label="Replay frame">
@@ -45,7 +58,7 @@ const canvas = $('canvas'), timeline = $('timeline');
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 const validXY = (x, y) => Number.isFinite(x) && Number.isFinite(y) && x !== -10000 && y !== -10000;
 let replay, gl, program, staticMesh, movingMesh, viewUniform, scaleUniform;
-let tick = 0, playing = false, lastTime = 0, dirty = true;
+let tick = 0, playing = false, lastTime = 0, dirty = true, followed = null;
 const camera = {x: 0, y: 0, zoom: 1, fit: 1};
 
 // drive.h/saveReplayToFile: little-endian counts, then actor and road records.
@@ -69,9 +82,10 @@ function decode(buffer) {
     const raw = int(), type = raw & 255, n = int(), moving = type >= 1 && type <= 3;
     const x = array(n), y = array(n);
     reserve(n * 4); // Z.
-    let heading, valid;
+    let vx, vy, heading, valid;
     if (moving) {
-      reserve(n * 12); // Velocity XYZ.
+      vx = array(n); vy = array(n);
+      reserve(n * 4); // Velocity Z.
       heading = array(n);
       valid = array(n, Int32Array);
     }
@@ -80,7 +94,7 @@ function decode(buffer) {
     const sequence = raw & 0x400 ? array(int(), Int32Array) : null;
     if (sequence && (!sequence.length || sequence.some(state => state < 0 || state > 3)))
       throw Error('Invalid traffic-light sequence.');
-    const record = {type, n, x, y, heading, valid, width: dimensions[0], length: dimensions[1],
+    const record = {type, n, x, y, vx, vy, heading, valid, width: dimensions[0], length: dimensions[1],
       mark, sequence, yieldWhenOff: !!(raw & 0x200)};
     if (moving) { actors.push(record); frames = Math.max(frames, n); }
     else if (type !== 99) map.push(record); // Exit-order metadata has no visible geometry.
@@ -120,9 +134,8 @@ function initGL() {
     flat out float category;
     out float along;
     void main() {
-      bool actor = kind < 4.0;
-      vec2 minimum = actor ? vec2(5.0, 3.0) : vec2(0.0, kind == 4.0 ? 0.45 : 0.85);
-      vec2 local = corner * max(size, minimum / zoom);
+      float minWidth = kind == 4.0 ? 0.45 : 0.85;
+      vec2 local = corner * max(size, vec2(0.0, minWidth / zoom));
       vec2 world = center + direction * local.x + vec2(-direction.y, direction.x) * local.y;
       gl_Position = vec4((world - viewCenter) * viewScale, 0.0, 1.0);
       uv = corner; tint = color; category = kind; along = (corner.x + 0.5) * size.x;
@@ -182,8 +195,36 @@ function segments(target, road, color) {
       length, widths[road.type] || .25, ...color, road.type);
   }
 }
-function dynamicData() {
-  const data = [], frame = Math.floor(tick), fraction = tick - frame;
+function actorPose(actor, frame, fraction) {
+  if (frame >= actor.n || !actor.valid[frame] || !validXY(actor.x[frame], actor.y[frame])) return null;
+  let next = Math.min(frame + 1, actor.n - 1);
+  if (!actor.valid[next] || !validXY(actor.x[next], actor.y[next])) next = frame;
+  const x = actor.x[frame] + (actor.x[next] - actor.x[frame]) * fraction;
+  const y = actor.y[frame] + (actor.y[next] - actor.y[frame]) * fraction;
+  const delta = actor.heading[next] - actor.heading[frame];
+  const angle = actor.heading[frame] + Math.atan2(Math.sin(delta), Math.cos(delta)) * fraction;
+  if (!Number.isFinite(angle)) return null;
+  // Rendering, selection and the outline all use the same minimum 5 × 3 pixel body.
+  const length = Math.max(actor.length || 4.5, 5 / camera.zoom);
+  const width = Math.max(actor.width || 1.8, 3 / camera.zoom);
+  return {x, y, cos: Math.cos(angle), sin: Math.sin(angle), next, length, width};
+}
+function updateActors(frame, fraction) {
+  // Keep the displayed poses for hit testing, including between recorded frames.
+  for (const actor of replay.actors) actor.pose = actorPose(actor, frame, fraction);
+  if (!followed) return;
+  if (!followed.pose) {
+    $('speed').textContent = 'Unavailable';
+    return;
+  }
+  const {x, y, next} = followed.pose;
+  camera.x = x; camera.y = y;
+  const velocity = values => values[frame] + (values[next] - values[frame]) * fraction;
+  const speed = Math.hypot(velocity(followed.vx), velocity(followed.vy)) * 3.6;
+  $('speed').textContent = Number.isFinite(speed) ? `${speed.toFixed(1)} km/h` : '— km/h';
+}
+function dynamicData(frame) {
+  const data = [];
   for (const road of replay.map) {
     if (road.type !== 9 && road.type !== 98) continue;
     const light = road.type === 98 ? replay.lights[road.mark] : road;
@@ -193,21 +234,25 @@ function dynamicData() {
     segments(data, road, color);
   }
   for (const actor of replay.actors) {
-    if (frame >= actor.n || !actor.valid[frame] || !validXY(actor.x[frame], actor.y[frame])) continue;
-    let next = Math.min(frame + 1, actor.n - 1);
-    if (!actor.valid[next] || !validXY(actor.x[next], actor.y[next])) next = frame;
-    const x = actor.x[frame] + (actor.x[next] - actor.x[frame]) * fraction;
-    const y = actor.y[frame] + (actor.y[next] - actor.y[frame]) * fraction;
-    const delta = actor.heading[next] - actor.heading[frame];
-    const angle = actor.heading[frame] + Math.atan2(Math.sin(delta), Math.cos(delta)) * fraction;
-    if (!Number.isFinite(angle)) continue;
+    if (!actor.pose || actor === followed) continue;
+    const {x, y, cos, sin, length, width} = actor.pose;
     const color = actor.type === 2 ? [1,.68,.38] : actor.type === 3 ? [.73,.62,1] : [.37,.87,.89];
-    data.push(x, y, Math.cos(angle), Math.sin(angle), actor.length || 4.5, actor.width || 1.8, ...color, actor.type);
+    data.push(x, y, cos, sin, length, width, ...color, actor.type);
+  }
+  if (followed?.pose) {
+    // Draw last, with a two-pixel outline and gap at every zoom level.
+    const {x, y, cos, sin, length, width} = followed.pose;
+    const gold = [1,.81,.35], gap = 4 / camera.zoom;
+    data.push(x, y, cos, sin, length + 2*gap, width + 2*gap, ...gold, 0,
+      x, y, cos, sin, length + gap, width + gap, .06,.09,.12, 0,
+      x, y, cos, sin, length, width, ...gold, followed.type);
   }
   return new Float32Array(data);
 }
 
 function draw() {
+  const frame = Math.floor(tick);
+  updateActors(frame, tick - frame);
   const dpr = Math.min(devicePixelRatio || 1, 2);
   const width = Math.round(canvas.clientWidth * dpr), height = Math.round(canvas.clientHeight * dpr);
   if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
@@ -215,18 +260,41 @@ function draw() {
   gl.uniform2f(viewUniform, camera.x, camera.y);
   gl.uniform2f(scaleUniform, 2 * camera.zoom / canvas.clientWidth, 2 * camera.zoom / canvas.clientHeight);
   gl.uniform1f(gl.getUniformLocation(program, 'zoom'), camera.zoom);
-  const data = dynamicData();
+  const data = dynamicData(frame);
   gl.bindBuffer(gl.ARRAY_BUFFER, movingMesh.buffer); gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
   movingMesh.count = data.length / 10;
   for (const m of [staticMesh, movingMesh]) {
     gl.bindVertexArray(m.vao); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, m.count);
   }
-  timeline.value = Math.floor(tick);
-  $('frame').textContent = `${Math.floor(tick)} / ${replay.frames - 1}`;
+  timeline.value = frame;
+  $('frame').textContent = `${frame} / ${replay.frames - 1}`;
   dirty = false;
+}
+function follow(actor = null) {
+  followed = actor;
+  $('vehicle').value = actor ? replay.actors.indexOf(actor) : -1;
+  $('details').hidden = !actor;
+  if (actor) camera.zoom = Math.max(camera.zoom, 8);
+  dirty = true;
+}
+function vehicleAt(event) {
+  const x = event.clientX - canvas.clientWidth/2, y = canvas.clientHeight/2 - event.clientY;
+  let closest = null, distance = event.pointerType === 'touch' ? 14 : 6;
+  for (const actor of replay.actors) {
+    if (actor.type !== 1 || !actor.pose) continue;
+    const p = actor.pose;
+    const dx = x - (p.x - camera.x) * camera.zoom, dy = y - (p.y - camera.y) * camera.zoom;
+    // Distance to the rotated body in CSS pixels.
+    const along = Math.abs(dx*p.cos + dy*p.sin) - p.length * camera.zoom/2;
+    const across = Math.abs(dy*p.cos - dx*p.sin) - p.width * camera.zoom/2;
+    const gap = Math.hypot(Math.max(0, along), Math.max(0, across));
+    if (gap <= distance) { closest = actor; distance = gap; }
+  }
+  return closest;
 }
 function fit() {
   if (!replay) return;
+  follow();
   const [x0, y0, x1, y1] = replay.bounds;
   camera.x = (x0+x1)/2; camera.y = (y0+y1)/2;
   camera.fit = Math.min(canvas.clientWidth / Math.max(20, x1-x0),
@@ -236,8 +304,10 @@ function fit() {
 function zoom(factor, x = canvas.clientWidth/2, y = canvas.clientHeight/2) {
   const previous = camera.zoom;
   camera.zoom = clamp(previous * factor, camera.fit / 4, Math.max(100, camera.fit));
-  camera.x += (x - canvas.clientWidth/2) * (1/previous - 1/camera.zoom);
-  camera.y -= (y - canvas.clientHeight/2) * (1/previous - 1/camera.zoom);
+  if (!followed) {
+    camera.x += (x - canvas.clientWidth/2) * (1/previous - 1/camera.zoom);
+    camera.y -= (y - canvas.clientHeight/2) * (1/previous - 1/camera.zoom);
+  }
   dirty = true;
 }
 function play(value) {
@@ -251,6 +321,8 @@ timeline.oninput = () => seek(+timeline.value);
 $('in').onclick = () => zoom(1.5);
 $('out').onclick = () => zoom(1/1.5);
 $('fit').onclick = fit;
+$('vehicle').onchange = () => follow(replay.actors[$('vehicle').value]);
+$('stop').onclick = () => follow();
 canvas.addEventListener('wheel', event => {
   event.preventDefault();
   if (replay) zoom(Math.exp(-clamp(event.deltaY * (event.deltaMode === 1 ? 16 : 1), -300, 300) * .002), event.clientX, event.clientY);
@@ -258,19 +330,33 @@ canvas.addEventListener('wheel', event => {
 let drag;
 canvas.onpointerdown = event => {
   if (event.button !== 0 || !replay || drag) return;
-  drag = {id: event.pointerId, x: event.clientX, y: event.clientY};
+  // Pick on press so a moving car can't escape before release.
+  drag = {id: event.pointerId, x: event.clientX, y: event.clientY, actor: vehicleAt(event), moved: false};
+  canvas.style.cursor = '';
   canvas.setPointerCapture(event.pointerId);
 };
 canvas.onpointermove = event => {
-  if (!drag || drag.id !== event.pointerId) return;
+  if (!drag) {
+    canvas.style.cursor = replay && vehicleAt(event) ? 'pointer' : '';
+    return;
+  }
+  if (drag.id !== event.pointerId) return;
+  if (!drag.moved) {
+    if (Math.hypot(event.clientX-drag.x, event.clientY-drag.y) < 5) return;
+    drag.moved = true;
+    follow();
+  }
   camera.x -= (event.clientX-drag.x)/camera.zoom; camera.y += (event.clientY-drag.y)/camera.zoom;
   drag.x = event.clientX; drag.y = event.clientY; dirty = true;
 };
-canvas.onlostpointercapture = () => { drag = null; };
+canvas.onlostpointercapture = event => { if (drag?.id === event.pointerId) drag = null; };
 canvas.onpointerup = canvas.onpointercancel = event => {
-  if (drag?.id === event.pointerId) { canvas.releasePointerCapture(event.pointerId); drag = null; }
+  if (drag?.id !== event.pointerId) return;
+  if (!drag.moved && event.type === 'pointerup') follow(drag.actor === followed ? null : drag.actor);
+  canvas.releasePointerCapture(event.pointerId); drag = null;
 };
 window.onkeydown = event => {
+  if (event.key === 'Escape' && followed) { follow(); return; }
   if (!replay || event.target.matches('input, select, button') || event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.code === 'Space') play(!playing);
   else if (event.key === 'ArrowLeft') seek(Math.floor(tick)-1);
@@ -286,6 +372,7 @@ window.onkeydown = event => {
 window.onresize = () => { dirty = true; };
 function fail(error) {
   playing = false; replay = null;
+  $('tracking').hidden = true;
   $('message').textContent = error.message;
   document.querySelectorAll('#controls button, #controls input, #controls select').forEach(el => el.disabled = true);
 }
@@ -314,6 +401,10 @@ function animate(now) {
     staticMesh = mesh(new Float32Array(data), gl.STATIC_DRAW);
     movingMesh = mesh(new Float32Array(0), gl.DYNAMIC_DRAW);
     timeline.max = replay.frames-1;
+    replay.actors.forEach((actor, i) => {
+      if (actor.type === 1) $('vehicle').add(new Option(`Vehicle #${i}`, i));
+    });
+    $('tracking').hidden = $('vehicle').options.length === 1;
     document.querySelectorAll('#controls button, #controls input, #controls select').forEach(el => el.disabled = false);
     $('message').textContent = '';
     fit(); requestAnimationFrame(animate);
