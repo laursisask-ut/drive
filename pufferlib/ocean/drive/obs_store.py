@@ -1,6 +1,6 @@
 """Compact GPU store of Drive observations for one rollout (exact w.r.t. the dense BF16 rows).
 
-A dense observation row is 1943 floats: 102 ego features, 63 partner tokens and 200 road tokens of
+A dense observation row contains 1946 floats, with 105 ego features, 63 partner tokens and 200 road tokens of
 7 features each. Most of it is padding (on average ~7 partners and ~70 road tokens are present) and
 every road token is a fixed function of the ego pose and one segment of the shared road table.
 
@@ -23,7 +23,7 @@ import triton.language as tl
 
 from pufferlib.ocean.drive import observation as layout
 
-EGO = layout.CLASSIC_EGO_FEATURES
+EGO = layout.EGO_FEATURES
 PARTNERS = layout.PARTNER_TOKENS * layout.TOKEN_FEATURES
 ROADS = layout.ROAD_TOKENS * layout.TOKEN_FEATURES
 DIM = EGO + PARTNERS + ROADS

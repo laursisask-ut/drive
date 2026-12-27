@@ -420,8 +420,7 @@ static int my_init(Env* env, PyObject* args, PyObject* kwargs) {
         PyErr_SetString(PyExc_ValueError, "scenario_length must be > 0 (set in INI or kwargs)");
         return -1;
     }
-    env->action_type = conf.action_type;
-    env->dynamics_model = conf.dynamics_model;
+    env->action_type = (int)unpack(kwargs, "action_type");
     env->reward_vehicle_collision = conf.reward_vehicle_collision;
     env->reward_offroad_collision = conf.reward_offroad_collision;
     env->reward_ade = conf.reward_ade;
@@ -431,7 +430,7 @@ static int my_init(Env* env, PyObject* args, PyObject* kwargs) {
     env->policy_agents_per_env = unpack(kwargs, "num_policy_controlled_agents");
     env->control_all_agents = unpack(kwargs, "control_all_agents");
     env->deterministic_agent_selection = unpack(kwargs, "deterministic_agent_selection");
-    env->dt = conf.dt;
+    env->dt = (float)unpack(kwargs, "dt");
     env->control_non_vehicles = (int)unpack(kwargs, "control_non_vehicles");
     
     if (kwargs && Py_IsTrue(PyDict_GetItemString(kwargs, "play_exactly_once"))) {
@@ -581,8 +580,8 @@ static int my_log(
     int* stop_line_counts,
     int* comfort_violation_counts,
     int* lane_center_offset_counts,
-    int* acceleration_action_counts,
-    int* steering_action_counts,
+    int* longitudinal_jerk_action_counts,
+    int* lateral_jerk_action_counts,
     int* speed_counts) {
     assign_to_dict(dict, "n", log->n);
     assign_to_dict(dict, "offroad_rate", log->offroad_rate);
@@ -641,10 +640,10 @@ static int my_log(
     if (assign_int_array_to_dict(dict, "lane_center_offset_counts", lane_center_offset_counts, LANE_CENTER_OFFSET_BUCKETS)) {
         return 1;
     }
-    if (assign_int_array_to_dict(dict, "acceleration_action_counts", acceleration_action_counts, CLASSIC_ACCELERATION_ACTION_BINS)) {
+    if (assign_int_array_to_dict(dict, "longitudinal_jerk_action_counts", longitudinal_jerk_action_counts, JERK_LONG_BINS)) {
         return 1;
     }
-    if (assign_int_array_to_dict(dict, "steering_action_counts", steering_action_counts, CLASSIC_STEERING_ACTION_BINS)) {
+    if (assign_int_array_to_dict(dict, "lateral_jerk_action_counts", lateral_jerk_action_counts, JERK_LAT_BINS)) {
         return 1;
     }
     if (assign_int_array_to_dict(dict, "speed_counts", speed_counts, SPEED_COUNT_BINS)) {

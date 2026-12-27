@@ -1,15 +1,10 @@
 import sys
 import onnxruntime
 import torch
-from types import SimpleNamespace
 
 from pufferlib.ocean.torch import Wayformer
 
-env_metadata = SimpleNamespace(
-    dynamics_model="classic",
-    single_action_space=SimpleNamespace(nvec=torch.tensor([7, 13])),
-)
-model = Wayformer(env_metadata)
+model = Wayformer()
 model.load_state_dict(
     torch.load(
         sys.argv[1],
@@ -19,7 +14,7 @@ model.load_state_dict(
 model.eval()
 
 example = torch.zeros((1, model.encoder.ego_dim + (63 + 200) * 7), dtype=torch.float32)
-torch.onnx.export(model, (example,), "transformer.onnx", input_names=["input"], output_names=["acceleration", "steering", "value"])
+torch.onnx.export(model, (example,), "transformer.onnx", input_names=["input"], output_names=["longitudinal_jerk", "lateral_jerk", "value"])
 
 print("testing inference")
 

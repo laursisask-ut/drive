@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
@@ -80,9 +81,12 @@ Weights* load_weights(const char* filename) {
 }
 
 float* get_weights(Weights* weights, int num_weights) {
+    if (!weights || num_weights < 0 || num_weights > weights->size - weights->idx) {
+        fprintf(stderr, "Insufficient weight data\n");
+        exit(EXIT_FAILURE);
+    }
     float* data = &weights->data[weights->idx];
     weights->idx += num_weights;
-    assert(weights->idx <= weights->size);
     return data;
 }
 

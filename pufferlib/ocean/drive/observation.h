@@ -1,19 +1,34 @@
 #ifndef DRIVE_OBSERVATION_H
 #define DRIVE_OBSERVATION_H
 
-// Keep in sync with observation.py.
+// Drive policy interface. Keep in sync with observation.py.
+static const float JERK_LONG[] = {-15.0f, -4.0f, 0.0f, 4.0f}; // m/s³
+static const float JERK_LAT[] = {-4.0f, 0.0f, 4.0f};
+enum {
+    JERK_LONG_BINS = sizeof(JERK_LONG) / sizeof(JERK_LONG[0]),
+    JERK_LAT_BINS = sizeof(JERK_LAT) / sizeof(JERK_LAT[0]),
+};
+#define MIN_DESIRED_A_LONG (-5.0f)
+#define MAX_DESIRED_A_LONG 4.0f
+#define MAX_DESIRED_A_LAT 4.0f
+#define MAX_STEERING_ANGLE 0.667f
+
+#define MAX_VEH_LEN 30.0f
 #define MAX_GOAL_SPEED 3.0f
-#define EGO_REVERSE_ENABLED_IDX 13
-#define EGO_GOAL_SPEED_IDX 17
+#define EGO_DESIRED_A_LONG_IDX 12
+#define EGO_DESIRED_A_LAT_IDX 13
+#define EGO_MAX_SPEED_IDX 14
+#define EGO_REVERSE_ENABLED_IDX 15
+#define EGO_WIDTH_IDX 16
+#define EGO_LENGTH_IDX 17
+#define EGO_WHEELBASE_IDX 18
+#define EGO_GOAL_RADIUS_IDX 19
+#define EGO_GOAL_SPEED_IDX 20
 #define EGO_GOAL_START (EGO_GOAL_SPEED_IDX + 1)
 #define EGO_LANE_START (EGO_GOAL_START + 6)
 #define EGO_HISTORY_START (EGO_LANE_START + 3)
 #define EGO_HISTORY_CAPACITY 60
-#define CLASSIC_EGO_FEATURES (EGO_HISTORY_START + 75)
-
-static inline int drive_ego_features(int dynamics_model) {
-    return CLASSIC_EGO_FEATURES + (dynamics_model == 1 ? 3 : 0);
-}
+#define EGO_FEATURES (EGO_HISTORY_START + 75)
 
 // Optional compact description of each observation row ("observation references"), written next to the
 // dense row when a buffer is attached. Road tokens are a subsequence of the agent's grid-cell road list;

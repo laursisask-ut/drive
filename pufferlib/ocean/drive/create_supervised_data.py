@@ -8,7 +8,10 @@ from multiprocessing import Pool
 
 import numpy as np
 from pufferlib.ocean.drive.observation import (
-    GOAL_SPEED_IDX, GOAL_START, HISTORY_START, LANE_START, MAX_GOAL_SPEED, REVERSE_ENABLED_IDX, ego_features,
+    DESIRED_A_LONG_IDX, DESIRED_A_LAT_IDX, EGO_FEATURES, GOAL_RADIUS_IDX,
+    GOAL_SPEED_IDX, GOAL_START, HISTORY_START, JERK_LAT, JERK_LONG, LANE_START, LENGTH_IDX,
+    MAX_DESIRED_A_LAT, MAX_DESIRED_A_LONG, MAX_GOAL_SPEED, MAX_SPEED_IDX,
+    MAX_STEERING_ANGLE, MAX_VEH_LEN, MIN_DESIRED_A_LONG, REVERSE_ENABLED_IDX, WHEELBASE_IDX, WIDTH_IDX,
 )
 from pufferlib.ocean.drive.road_types import STOP_SIGN, RIGHT_HAND_STOP_LINE, stop_line_fallback_type
 
@@ -27,9 +30,6 @@ def get_lanelet_map():
     if lanelet2_map is None:
         lanelet2_map = load("tartu_large_processed.osm", projector)
     return lanelet2_map
-
-ACCELERATION_VALUES = [-5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0]
-STEERING_VALUES = [-0.667, -0.5, -0.333, -0.167, -0.08, -0.01, 0.0, 0.01, 0.08, 0.167, 0.333, 0.500, 0.667]
 
 def to_egocentric_vector(x, y, ego_heading):
     rel_x = x * math.cos(ego_heading) + y * math.sin(ego_heading)
@@ -62,18 +62,6 @@ def iter_linestring(linestring):
         prev = point
 
 
-def normalize_heading(heading):
-    # Make heading always be in range [0, 2*pi]
-    while heading >= 2 * math.pi:
-        heading -= 2 * math.pi
-    while heading < 0:
-        heading += 2 * math.pi
-    return heading
-
-def calculate_heading_change(a, b):
-    return min(b - a, b - a - 2 * math.pi, b - a + 2 * math.pi, key=abs)
-
-
 def write_history(data, t, x, y, heading, speed, policy_actions):
     """Write past states and normalized commands, newest first.
 
@@ -83,7 +71,7 @@ def write_history(data, t, x, y, heading, speed, policy_actions):
     past_steps = np.maximum(t - np.arange(1, 11), 0)
     cosine, sine = np.cos(heading[t]), np.sin(heading[t])
     dx, dy = x[past_steps] - x[t], y[past_steps] - y[t]
-    history = data[HISTORY_START:ego_features()]
+    history = data[HISTORY_START:EGO_FEATURES]
     positions = history[:20].reshape(-1, 2)
     positions[:, 0] = (dx * cosine + dy * sine) * 0.02
     positions[:, 1] = (-dx * sine + dy * cosine) * 0.02
@@ -94,24 +82,62 @@ def write_history(data, t, x, y, heading, speed, policy_actions):
     # Older speed samples repeat the initial speed if they predate the scenario.
     history[50:55] = speed[np.maximum(t - np.array([20, 30, 40, 50, 60]), 0)] / 27.7
     commands = history[55:75].reshape(10, 2)
-    commands[:] = 0  # Normalized physical zero: no acceleration or steering.
+    commands[:] = 0  # Zero jerk holds both targets.
     count = min(t, 10)
     commands[:count] = policy_actions[t-count:t][::-1]
 
 
-def calculate_steering_rate(desired_steering, steering_angle):
-    low_steering_rate = 3.0 / 16.135
-    high_steering_rate = 5.5 / 16.135
+def nearest_jerk(current, target, bins, low, high, dt):
+    """Choose the closest reachable acceleration, preferring zero jerk at a limit."""
+    candidates = []
+    for index, jerk in enumerate(bins):
+        # Match integrate_desired_acceleration, including its stop at zero.
+        value = current + jerk * dt
+        if current * value < 0 or abs(value) < 1e-6:
+            value = 0.0
+        value = min(high, max(low, value))
+        candidates.append((abs(value - target), abs(jerk), index, value))
+    _, _, index, value = min(candidates)
+    return index, value
 
-    low_steering_rate_error = 0.2 / 16.135
-    high_steering_rate_error = 1.5 / 16.135
 
-    steering_error = abs(desired_steering - steering_angle)
-
-    slope = (high_steering_rate - low_steering_rate) / (high_steering_rate_error - low_steering_rate_error)
-    intercept = low_steering_rate - slope * low_steering_rate_error
-
-    return min(high_steering_rate, max(low_steering_rate, steering_error * slope + intercept))
+def expert_controls(speed, heading, wheelbase, dt=0.1, delay=2, steering_angle=None):
+    """Approximate jerk labels from the trajectory, leading actuator response by `delay` steps."""
+    yaw_rate = np.diff(np.unwrap(heading)) / dt
+    acceleration = np.diff(speed) / dt
+    lateral = speed[:-1] * yaw_rate
+    count = len(acceleration) - delay
+    actions = np.empty((count, 2), dtype=np.int32)
+    commands = np.empty((count, 2), dtype=np.float32)
+    targets = np.empty((count, 2), dtype=np.float32)
+    if steering_angle is None:
+        steering = np.zeros(count, dtype=np.float32)
+    else:
+        steering = np.asarray(steering_angle, dtype=np.float32)
+        if steering.shape != (len(speed),) or not np.isfinite(steering).all():
+            raise ValueError("Expected one finite steering angle per speed sample")
+        steering = steering[:count]
+    a_long = a_lat = 0.0
+    for t in range(count):
+        # When wheel measurements are unavailable, estimate from the completed
+        # turn and retain the last estimate while stationary.
+        if steering_angle is None and t:
+            v = 0.5 * (speed[t - 1] + speed[t])
+            if abs(v) > 0.1:
+                angle = math.atan(wheelbase * yaw_rate[t - 1] / v)
+                steering[t] = min(MAX_STEERING_ANGLE, max(-MAX_STEERING_ANGLE, angle))
+            else:
+                steering[t] = steering[t - 1]
+        targets[t, 0] = a_long / (-MIN_DESIRED_A_LONG if a_long < 0 else MAX_DESIRED_A_LONG)
+        targets[t, 1] = a_lat / MAX_DESIRED_A_LAT
+        i, a_long = nearest_jerk(a_long, acceleration[t + delay], JERK_LONG,
+                                 MIN_DESIRED_A_LONG, MAX_DESIRED_A_LONG, dt)
+        j, a_lat = nearest_jerk(a_lat, lateral[t + delay], JERK_LAT,
+                                -MAX_DESIRED_A_LAT, MAX_DESIRED_A_LAT, dt)
+        actions[t] = i, j
+        commands[t, 0] = JERK_LONG[i] / (-JERK_LONG[0] if JERK_LONG[i] < 0 else JERK_LONG[-1])
+        commands[t, 1] = JERK_LAT[j] / JERK_LAT[-1]
+    return actions, commands, targets, steering
 
 
 def process_scenario(filepath):
@@ -128,7 +154,7 @@ def process_scenario(filepath):
     sample_count = steps - 3
     if sample_count <= 0 or any(len(v) != steps + 1 for v in trajectory.values()):
         raise ValueError(f"{filepath}: need matching trajectories extending beyond 3 steps")
-    ego_dim = ego_features()
+    ego_dim = EGO_FEATURES
     inputs = np.zeros((sample_count, ego_dim + 63 * 7 + 200 * 7), dtype=np.float32)
     # One arrival speed limit for all stops on this trajectory, in m/s.
     goal_speed = scenario["ego"].get("goal_speed")
@@ -141,51 +167,14 @@ def process_scenario(filepath):
     if reverse_enabled not in (0, 1):
         raise ValueError(f"{filepath}: reverse_enabled must be 0 or 1")
     inputs[:, REVERSE_ENABLED_IDX] = reverse_enabled
-    expert_actions = np.zeros((steps, 2), dtype=np.int32)
-    expert_actions[:, 0] = ACCELERATION_VALUES.index(0.0)
-    expert_actions[:, 1] = STEERING_VALUES.index(0.0)
+    wheelbase = scenario["ego"].get("wheelbase", 0.6 * scenario["ego"]["length"])
+    inputs[:, WHEELBASE_IDX] = wheelbase / MAX_VEH_LEN
     waypoints = np.zeros((sample_count, 5, 2), dtype=np.float32)
     waypoint_mask = np.zeros((sample_count, 5), dtype=np.int8)
-
-    prev_heading = scenario["ego"]["heading"][0]
-    prev_speed = scenario["ego"]["speed"][0]
-    steering_angles = []
-    steering_angle = 0
-
-    for t in range(steps):
-        steering_angles.append(steering_angle)
-        speed = scenario["ego"]["speed"][t]
-        next_speed = scenario["ego"]["speed"][t + 1]
-        next_heading = normalize_heading(scenario["ego"]["heading"][t + 1])
-
-        desired_acceleration = (next_speed - prev_speed) / 0.1
-        if next_speed < 0.01 and prev_speed <= 0.1:
-            accel_action_idx = ACCELERATION_VALUES.index(-1.0)
-        elif desired_acceleration > 0:
-            accel_action_idx = max([i for i in range(len(ACCELERATION_VALUES)) if ACCELERATION_VALUES[i] >= 0 and desired_acceleration >= ACCELERATION_VALUES[i]], key=lambda x: ACCELERATION_VALUES[x])
-        else:
-            accel_action_idx = min([i for i in range(len(ACCELERATION_VALUES)) if ACCELERATION_VALUES[i] <= 0 and desired_acceleration <= ACCELERATION_VALUES[i]], key=lambda x: ACCELERATION_VALUES[x])
-        expert_actions[t][0] = accel_action_idx
-        prev_speed = max(0.1, prev_speed + ACCELERATION_VALUES[accel_action_idx] * 0.1)
-
-        if speed > 0.1:
-            wheelbase = 0.6 * scenario["ego"]["length"]
-            desired_steering = math.atan(calculate_heading_change(prev_heading, next_heading) * wheelbase / speed / 0.1)
-            if desired_steering > 0:
-                steering_action_idx = max([i for i in range(len(STEERING_VALUES)) if STEERING_VALUES[i] >= 0 and desired_steering >= STEERING_VALUES[i]], key=lambda x: STEERING_VALUES[x])
-            else:
-                steering_action_idx = min([i for i in range(len(STEERING_VALUES)) if STEERING_VALUES[i] <= 0 and desired_steering <= STEERING_VALUES[i]], key=lambda x: STEERING_VALUES[x])
-            expert_actions[t][1] = steering_action_idx
-            max_steer_rate = calculate_steering_rate(STEERING_VALUES[steering_action_idx], steering_angle) * 0.1
-            steering_angle += max(min(STEERING_VALUES[steering_action_idx] - steering_angle, max_steer_rate), -max_steer_rate)
-            prev_heading = normalize_heading(prev_heading + speed * 0.1 * math.tan(steering_angle) / wheelbase)
-
-    action_delay_steps = 2
-    issued_actions = expert_actions[action_delay_steps:]
-    policy_actions = np.column_stack((
-        np.asarray(ACCELERATION_VALUES)[issued_actions[:, 0]] / 4.0,
-        np.asarray(STEERING_VALUES)[issued_actions[:, 1]] / 0.667,
-    ))
+    issued_actions, policy_actions, targets, steering_angles = expert_controls(
+        trajectory["speed"], trajectory["heading"], wheelbase,
+        steering_angle=scenario["ego"].get("steering_angle"),
+    )
 
     for row in range(sample_count):
         t = row
@@ -246,11 +235,13 @@ def process_scenario(filepath):
         data[8] = 5e-4  # Speed-limit reward coefficient
         data[9] = 0.0  # Lane-center bias
         data[10] = speed / 27.7
-        data[11] = steering_angles[t] / 0.667
-        data[12] = 50 / 3.6 / 27.7
-        data[14] = scenario["ego"]["width"] / 15.0
-        data[15] = scenario["ego"]["length"] / 30.0
-        data[16] = 1.0  # Goal radius / 3 m
+        data[11] = steering_angles[t] / MAX_STEERING_ANGLE
+        data[DESIRED_A_LONG_IDX] = targets[t, 0]
+        data[DESIRED_A_LAT_IDX] = targets[t, 1]
+        data[MAX_SPEED_IDX] = 50 / 3.6 / 27.7
+        data[WIDTH_IDX] = scenario["ego"]["width"] / 15.0
+        data[LENGTH_IDX] = scenario["ego"]["length"] / MAX_VEH_LEN
+        data[GOAL_RADIUS_IDX] = 1.0  # Goal radius / 3 m
         goals = data[GOAL_START:LANE_START]
         goals[:2] = rel_goal_x * 0.005, rel_goal_y * 0.005
         goals[2:4] = rel_next_goal_x * 0.005, rel_next_goal_y * 0.005
@@ -274,7 +265,7 @@ def process_scenario(filepath):
             data[ego_dim + 7 * i] = obj_x * 0.02
             data[ego_dim + 7 * i + 1] = obj_y * 0.02
             data[ego_dim + 7 * i + 2] = obj["width"] / 15.0
-            data[ego_dim + 7 * i + 3] = obj["length"] / 30.0
+            data[ego_dim + 7 * i + 3] = obj["length"] / MAX_VEH_LEN
             data[ego_dim + 7 * i + 4] = obj_heading_x
             data[ego_dim + 7 * i + 5] = obj_heading_y
             data[ego_dim + 7 * i + 6] = obj["speed"][t] / 27.7

@@ -11,7 +11,6 @@
 typedef struct DriveNet DriveNet;
 struct DriveNet {
     int num_agents;
-    int ego_dim;
     float* obs_self;
     float* obs_partner;
     float* obs_road;
@@ -43,27 +42,16 @@ struct DriveNet {
     Multidiscrete* multidiscrete;
 };
 
-DriveNet* init_drivenet(Weights* weights, int num_agents, int dynamics_model) {
-    DriveNet* net = calloc(1, sizeof(DriveNet));
+DriveNet* init_drivenet(Weights* weights, int num_agents) {
     int hidden_size = 256;
     int input_size = 64;
 
-    int ego_dim = drive_ego_features(dynamics_model);
+    int ego_dim = EGO_FEATURES;
+    int logit_sizes[2] = {JERK_LONG_BINS, JERK_LAT_BINS};
+    int action_size = JERK_LONG_BINS + JERK_LAT_BINS;
 
-    // Determine action space size based on dynamics model
-    int action_size, logit_sizes[2];
-    if (dynamics_model == CLASSIC) {
-        action_size = 20;  // 7 + 13
-        logit_sizes[0] = 7;
-        logit_sizes[1] = 13;
-    } else {  // JERK
-        action_size = 7;   // 4 + 3
-        logit_sizes[0] = 4;
-        logit_sizes[1] = 3;
-    }
-
+    DriveNet* net = calloc(1, sizeof(DriveNet));
     net->num_agents = num_agents;
-    net->ego_dim = ego_dim;
     net->obs_self = calloc(num_agents*ego_dim, sizeof(float));
     net->obs_partner = calloc(num_agents*63*7, sizeof(float));
     net->obs_road = calloc(num_agents*200*14, sizeof(float));
@@ -132,7 +120,7 @@ void free_drivenet(DriveNet* net) {
 }
 
 void forward(DriveNet* net, float* observations, int* actions) {
-    int ego_dim = net->ego_dim;
+    const int ego_dim = EGO_FEATURES;
 
     // Clear previous observations
     memset(net->obs_self, 0, net->num_agents * ego_dim * sizeof(float));

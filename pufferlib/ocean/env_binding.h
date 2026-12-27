@@ -19,8 +19,8 @@ static int my_log(
     int* stop_line_counts,
     int* comfort_violation_counts,
     int* lane_center_offset_counts,
-    int* acceleration_action_counts,
-    int* steering_action_counts,
+    int* longitudinal_jerk_action_counts,
+    int* lateral_jerk_action_counts,
     int* speed_counts);
 static int my_init(Env* env, PyObject* args, PyObject* kwargs);
 
@@ -208,6 +208,22 @@ static PyObject* env_reset(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// Reject stale action indices before advancing any cars. The standalone
+// simulator's bounds error would terminate the calling Python process.
+static int validate_jerk_actions(const Env* env) {
+    if (env->action_type == 1) return 0;
+    const int (*actions)[2] = (const int(*)[2])env->actions;
+    for (int i = 0; i < env->active_agent_count; i++) {
+        if (!valid_jerk_indices(actions[i][0], actions[i][1])) {
+            PyErr_Format(PyExc_ValueError,
+                "Invalid jerk indices [%d, %d] for agent %d, expected MultiDiscrete([%d, %d])",
+                actions[i][0], actions[i][1], i, JERK_LONG_BINS, JERK_LAT_BINS);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // Python function to step the environment
 static PyObject* env_step(PyObject* self, PyObject* args) {
     int num_args = PyTuple_Size(args);
@@ -220,6 +236,7 @@ static PyObject* env_step(PyObject* self, PyObject* args) {
     if (!env){
         return NULL;
     }
+    if (validate_jerk_actions(env)) return NULL;
     c_step(env);
     Py_RETURN_NONE;
 }
@@ -540,6 +557,9 @@ static PyObject* vec_step(PyObject* self, PyObject* arg) {
     }
 
     for (int i = 0; i < vec->num_envs; i++) {
+        if (validate_jerk_actions(vec->envs[i])) return NULL;
+    }
+    for (int i = 0; i < vec->num_envs; i++) {
         c_step(vec->envs[i]);
     }
     Py_RETURN_NONE;
@@ -599,8 +619,8 @@ static PyObject* vec_log(PyObject* self, PyObject* args) {
     int stop_line_counts[COEFFICIENT_COUNT_BINS];
     int comfort_violation_counts[COEFFICIENT_COUNT_BINS];
     int lane_center_offset_counts[LANE_CENTER_OFFSET_BUCKETS];
-    int acceleration_action_counts[CLASSIC_ACCELERATION_ACTION_BINS];
-    int steering_action_counts[CLASSIC_STEERING_ACTION_BINS];
+    int longitudinal_jerk_action_counts[JERK_LONG_BINS];
+    int lateral_jerk_action_counts[JERK_LAT_BINS];
     int speed_counts[SPEED_COUNT_BINS];
     memset(collision_counts, 0, sizeof(int)*COLLISION_COUNT_BUCKETS);
     memset(expert_collision_counts, 0, sizeof(int)*COEFFICIENT_COUNT_BINS);
@@ -608,8 +628,8 @@ static PyObject* vec_log(PyObject* self, PyObject* args) {
     memset(stop_line_counts, 0, sizeof(int)*COEFFICIENT_COUNT_BINS);
     memset(comfort_violation_counts, 0, sizeof(int)*COEFFICIENT_COUNT_BINS);
     memset(lane_center_offset_counts, 0, sizeof(int)*LANE_CENTER_OFFSET_BUCKETS);
-    memset(acceleration_action_counts, 0, sizeof(int)*CLASSIC_ACCELERATION_ACTION_BINS);
-    memset(steering_action_counts, 0, sizeof(int)*CLASSIC_STEERING_ACTION_BINS);
+    memset(longitudinal_jerk_action_counts, 0, sizeof(int)*JERK_LONG_BINS);
+    memset(lateral_jerk_action_counts, 0, sizeof(int)*JERK_LAT_BINS);
     memset(speed_counts, 0, sizeof(int)*SPEED_COUNT_BINS);
     for (int i = 0; i < vec->num_envs; i++) {
         Env* env = vec->envs[i];
@@ -648,13 +668,13 @@ static PyObject* vec_log(PyObject* self, PyObject* args) {
             lane_center_offset_counts[j] += env->lane_center_offset_counts[j];
             env->lane_center_offset_counts[j] = 0;
         }
-        for (int j = 0; j < CLASSIC_ACCELERATION_ACTION_BINS; j++) {
-            acceleration_action_counts[j] += env->acceleration_action_counts[j];
-            env->acceleration_action_counts[j] = 0;
+        for (int j = 0; j < JERK_LONG_BINS; j++) {
+            longitudinal_jerk_action_counts[j] += env->longitudinal_jerk_action_counts[j];
+            env->longitudinal_jerk_action_counts[j] = 0;
         }
-        for (int j = 0; j < CLASSIC_STEERING_ACTION_BINS; j++) {
-            steering_action_counts[j] += env->steering_action_counts[j];
-            env->steering_action_counts[j] = 0;
+        for (int j = 0; j < JERK_LAT_BINS; j++) {
+            lateral_jerk_action_counts[j] += env->lateral_jerk_action_counts[j];
+            env->lateral_jerk_action_counts[j] = 0;
         }
     }
 
@@ -676,8 +696,8 @@ static PyObject* vec_log(PyObject* self, PyObject* args) {
         stop_line_counts,
         comfort_violation_counts,
         lane_center_offset_counts,
-        acceleration_action_counts,
-        steering_action_counts,
+        longitudinal_jerk_action_counts,
+        lateral_jerk_action_counts,
         speed_counts);
     assign_to_dict(dict, "n", n);
 

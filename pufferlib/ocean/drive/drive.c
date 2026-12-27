@@ -6,8 +6,9 @@
 // Use this test if the network changes to ensure that the forward pass
 // matches the torch implementation to the 3rd or ideally 4th decimal place
 void test_drivenet() {
-    int num_obs = drive_ego_features(CLASSIC) + 7*(MAX_VISIBLE_AGENTS - 1) + 7*MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int num_obs = drive_observation_size();
     int num_actions = 2;
+    int num_logits = JERK_LONG_BINS + JERK_LAT_BINS;
     int num_agents = 4;
 
     float* observations = calloc(num_agents*num_obs, sizeof(float));
@@ -19,13 +20,13 @@ void test_drivenet() {
 
     //Weights* weights = load_weights("resources/drive/puffer_drive_weights.bin");
     Weights* weights = load_weights("puffer_drive_weights.bin");
-    DriveNet* net = init_drivenet(weights, num_agents, CLASSIC);
+    DriveNet* net = init_drivenet(weights, num_agents);
 
     forward(net, observations, actions);
-    for (int i = 0; i < num_agents*num_actions; i++) {
-        printf("idx: %d, action: %d, logits:", i, actions[i]);
-        for (int j = 0; j < num_actions; j++) {
-            printf(" %.6f", net->actor->output[i*num_actions + j]);
+    for (int i = 0; i < num_agents; i++) {
+        printf("idx: %d, jerk indices: %d %d, logits:", i, actions[2*i], actions[2*i+1]);
+        for (int j = 0; j < num_logits; j++) {
+            printf(" %.6f", net->actor->output[i*num_logits + j]);
         }
         printf("\n");
     }
@@ -44,7 +45,6 @@ void demo() {
 
     Drive env = {
         .human_agent_idx = 0,
-        .dynamics_model = conf.dynamics_model,
         .reward_vehicle_collision = conf.reward_vehicle_collision,
         .reward_offroad_collision = conf.reward_offroad_collision,
         .reward_ade = conf.reward_ade,
@@ -61,45 +61,21 @@ void demo() {
     c_reset(&env);
     c_render(&env);
     Weights* weights = load_weights("resources/drive/puffer_drive_weights.bin");
-    DriveNet* net = init_drivenet(weights, env.active_agent_count, env.dynamics_model);
+    DriveNet* net = init_drivenet(weights, env.active_agent_count);
     //Client* client = make_client(&env);
-    int accel_delta = 2;
-    int steer_delta = 4;
     while (!WindowShouldClose()) {
         // Handle camera controls
         int (*actions)[2] = (int(*)[2])env.actions;
-        forward(net, env.observations, env.actions);
+        forward(net, env.observations, (int*)env.actions);
         if (IsKeyDown(KEY_LEFT_SHIFT)) {
-            actions[env.human_agent_idx][0] = 3;
-            actions[env.human_agent_idx][1] = 6;
-            if(IsKeyDown(KEY_UP) || IsKeyDown(KEY_W)){
-                actions[env.human_agent_idx][0] += accel_delta;
-                // Cap acceleration to maximum of 6
-                if(actions[env.human_agent_idx][0] > 6) {
-                    actions[env.human_agent_idx][0] = 6;
-                }
-            }
-            if(IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S)){
-                actions[env.human_agent_idx][0] -= accel_delta;
-                // Cap acceleration to minimum of 0
-                if(actions[env.human_agent_idx][0] < 0) {
-                    actions[env.human_agent_idx][0] = 0;
-                }
-            }
-            if(IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A)){
-                actions[env.human_agent_idx][1] += steer_delta;
-                // Cap steering to minimum of 0
-                if(actions[env.human_agent_idx][1] < 0) {
-                    actions[env.human_agent_idx][1] = 0;
-                }
-            }
-            if(IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D)){
-                actions[env.human_agent_idx][1] -= steer_delta;
-                // Cap steering to maximum of 12
-                if(actions[env.human_agent_idx][1] > 12) {
-                    actions[env.human_agent_idx][1] = 12;
-                }
-            }
+            int* jerk = actions[env.human_agent_idx];
+            jerk[0] = 2;  // Zero longitudinal jerk holds the current target.
+            jerk[1] = 1;
+            if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W)) jerk[0] = 3;
+            if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S)) jerk[0] = 1;
+            if (IsKeyDown(KEY_SPACE)) jerk[0] = 0;
+            if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A)) jerk[1] = 2;
+            if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D)) jerk[1] = 0;
             if(IsKeyPressed(KEY_TAB)){
                 env.human_agent_idx = (env.human_agent_idx + 1) % env.active_agent_count;
             }
@@ -126,7 +102,6 @@ void performance_test() {
     long test_time = 10;
     Drive env = {
         .human_agent_idx = 0,
-        .dynamics_model = conf.dynamics_model,
         .reward_vehicle_collision = conf.reward_vehicle_collision,
         .reward_offroad_collision = conf.reward_offroad_collision,
         .reward_ade = conf.reward_ade,
@@ -155,10 +130,8 @@ void performance_test() {
     while (time(NULL) - start < test_time) {
         // Set random actions for all agents
         for(int j = 0; j < env.active_agent_count; j++) {
-            int accel = rand() % 7;
-            int steer = rand() % 13;
-            actions[j][0] = accel;  // -1, 0, or 1
-            actions[j][1] = steer;  // Random steering
+            actions[j][0] = rand() % JERK_LONG_BINS;
+            actions[j][1] = rand() % JERK_LAT_BINS;
         }
 
         c_step(&env);

@@ -154,6 +154,9 @@ def write_compile_commands(path):
 extra_compile_args = [
     "-DNPY_NO_DEPRECATED_API=NPY_1_7_API_VERSION",
     "-DPLATFORM_DESKTOP",
+    # No FMA contraction: obs_store.py rebuilds Drive road tokens bit-exactly without FMA. Compilers that
+    # target FMA by default (e.g. Ubuntu 26.04 gcc: x86-64-v3) would otherwise fuse a*b - c*d.
+    "-ffp-contract=off",
 ]
 extra_link_args = ["-fwrapv"]
 cxx_args = [

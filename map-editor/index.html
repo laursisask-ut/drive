@@ -36,7 +36,7 @@
 <script>
 'use strict';
 // One-file, dependency-free editor. Imported XML is retained verbatim; exports splice
-// only changed primitives. XML is parsed in bounded batches, never one giant DOM.
+// changed primitives and drop duplicate IDs. XML is parsed in bounded batches.
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const parser = new DOMParser(), serializer = new XMLSerializer();
@@ -74,7 +74,7 @@ let width=1,height=1,dpr=1,sceneDirty=true,framePending=false,toastTimer;
 function notify(message){$('toast').textContent=message;$('toast').style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').style.display='none',5500);}
 function busy(on,title='',detail='',fraction=0){state.loading=on;$('busy').style.display=on?'flex':'none';$('busyTitle').textContent=title;$('busyDetail').textContent=detail;$('progress').value=fraction;}
 function readXML(text){const doc=parser.parseFromString(text,'application/xml');if(doc.getElementsByTagName('parsererror').length)throw Error('Invalid XML: '+doc.getElementsByTagName('parsererror')[0].textContent.slice(0,180));return doc;}
-function emptyLayer(slot){return {slot,name:slot?'pedestrian.osm':'tartu_large_processed.osm',loaded:false,visible:true,opacity:slot?.8:1,source:'<?xml version="1.0" encoding="UTF-8"?>\n<osm version="0.6" generator="PufferDrive map editor">\n</osm>\n',node:new Map(),way:new Map(),relation:new Map(),dirty:new Map(),next:-1n,grid:new Map(),overflow:[],bounds:null,close:0,insert:{},boundsRanges:[],undo:[],redo:[]};}
+function emptyLayer(slot){return {slot,name:slot?'pedestrian.osm':'tartu_large_processed.osm',loaded:false,visible:true,opacity:slot?.8:1,source:'<?xml version="1.0" encoding="UTF-8"?>\n<osm version="0.6" generator="PufferDrive map editor">\n</osm>\n',node:new Map(),way:new Map(),relation:new Map(),dirty:new Map(),next:-1n,grid:new Map(),overflow:[],bounds:null,close:0,insert:{},boundsRanges:[],duplicateRanges:[],undo:[],redo:[]};}
 state.layers=[emptyLayer(0),emptyLayer(1)];
 function active(){return state.layers[state.active];}
 // Cache observed values and lanelet ownership once per import/edit, never per frame.
@@ -200,7 +200,13 @@ async function parseOSM(source,slot,name){
   const elements=Array.from(doc.documentElement.children);
   if(elements.length!==ranges.length)throw Error('Unexpected XML structure.');
   elements.forEach((el,i)=>{const range=ranges[i],kind=el.tagName;
-   if(kinds.includes(kind)){const e=decodeElement(el,range.start,range.end);if(layer[kind].has(e.id))throw Error('Duplicate '+kind+' ID '+e.id);layer[kind].set(e.id,e);if(e.id[0]==='-'&&BigInt(e.id)<=layer.next)layer.next=BigInt(e.id)-1n;count++;}
+   if(kinds.includes(kind)){
+    if(layer[kind].has(el.getAttribute('id'))){layer.duplicateRanges.push(range);return;}
+    const e=decodeElement(el,range.start,range.end);
+    layer[kind].set(e.id,e);
+    if(e.id[0]==='-'&&BigInt(e.id)<=layer.next)layer.next=BigInt(e.id)-1n;
+    count++;
+   }
    else if(kind==='bounds')layer.boundsRanges.push(range);
   });
   ranges=[];batchStart=end;busy(true,'Reading '+name,count.toLocaleString()+' elements · parsing XML',end/source.length*.7);await pause();
@@ -442,7 +448,26 @@ function renderLayers(){
 }
 let requestedSlot=null,toolDefaultsSlot=0;
 function pickFiles(slot=null){requestedSlot=slot;$('files').multiple=slot===null;$('files').value='';$('files').click();}
-async function loadFiles(files,slot=null){if(state.loading)return;let loaded=0;try{for(const file of files){const target=slot??(/pedestrian|walkway|footway/i.test(file.name)?1:0);if(state.layers[target].dirty.size&&!confirm('Replace '+state.layers[target].name+'? Download first to keep your edits.'))continue;busy(true,'Opening '+file.name,'Reading local file…');await pause();const layer=await parseOSM(await file.text(),target,file.name);state.layers[target]=layer;state.active=target;state.selection=null;state.nodeContext=null;state.draw=[];state.pair=[];loaded++;}renderLayers();renderInspector();updateToolUI();if(loaded){fit();notify('Loaded '+loaded+' map'+(loaded===1?'':'s')+'. Scroll to zoom; click to inspect.');}}catch(error){notify(error.message);console.error(error);}finally{busy(false);renderLayers();invalidate();}}
+async function loadFiles(files,slot=null){
+ if(state.loading)return;
+ let loaded=0,duplicates=0;
+ try{
+  for(const file of files){
+   const target=slot??(/pedestrian|walkway|footway/i.test(file.name)?1:0);
+   if(state.layers[target].dirty.size&&!confirm('Replace '+state.layers[target].name+'? Download first to keep your edits.'))continue;
+   busy(true,'Opening '+file.name,'Reading local file…');await pause();
+   const layer=await parseOSM(await file.text(),target,file.name);
+   duplicates+=layer.duplicateRanges.length;
+   state.layers[target]=layer;state.active=target;state.selection=null;state.nodeContext=null;state.draw=[];state.pair=[];loaded++;
+  }
+  renderLayers();renderInspector();updateToolUI();
+  if(loaded){
+   fit();
+   const detail=duplicates?'Skipped '+duplicates.toLocaleString()+' duplicate element'+(duplicates===1?'':'s')+'.':'Scroll to zoom; click to inspect.';
+   notify('Loaded '+loaded+' map'+(loaded===1?'':'s')+'. '+detail);
+  }
+ }catch(error){notify(error.message);console.error(error);}finally{busy(false);renderLayers();invalidate();}
+}
 function newLayer(slot){const old=state.layers[slot];if(old.dirty.size&&!confirm('Replace this layer? Download first to keep your edits.'))return;const l=emptyLayer(slot);l.loaded=true;l.close=l.source.indexOf('</osm>');l.insert={node:l.close,way:l.close,relation:l.close};state.layers[slot]=l;setActive(slot);state.selection=null;renderInspector();if(!state.layers[1-slot].loaded)fit();notify('Empty '+(slot?'pedestrian':'road')+' layer ready.');}
 function setMode(mode){state.mode=mode;state.draw=[];state.pair=[];state.pointer=null;state.hits=null;if(mode!=='select'){if(!active().loaded)newLayer(state.active);if(!active().visible){active().visible=true;renderLayers();}if(state.active!==toolDefaultsSlot){$('laneSubtype').value=state.active?'walkway':'road';$('boundType').value=state.active?'virtual':'road_border';$('drawType').value=state.active?'virtual':'road_border';$('laneWidth').value=state.active?'1.5':'3.5';toolDefaultsSlot=state.active;}}refreshDrawingChoices();updateToolUI();invalidate(false);}
 function updateToolUI(){document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===state.mode));$('wayOptions').classList.toggle('hidden',state.mode!=='way');$('laneOptions').classList.toggle('hidden',!['lane','pair'].includes(state.mode));$('widthOptions').classList.toggle('hidden',state.mode!=='lane');$('elevationField').classList.toggle('hidden',!['way','lane'].includes(state.mode));$('drawActions').classList.toggle('hidden',state.mode==='select');$('finishDraw').textContent=state.mode==='pair'?'Create lanelet':'Finish';$('finishDraw').disabled=state.mode==='pair'?state.pair.length!==2:state.draw.length<2;$('drawHint').textContent=state.mode==='pair'?'Pick bounds in the active layer. Left/right roles determine travel direction.':state.mode==='lane'?'Draw the centerline in travel direction. Enter finishes; Esc cancels.':'Click to add vertices. Enter finishes; Esc cancels.';$('pairHint').textContent=state.mode==='pair'?`Left: ${state.pair[0]?.id??'click a way'} · Right: ${state.pair[1]?.id??'click a way'}`:'';$('modePill').textContent={select:'SELECT / INSPECT',way:'DRAW / WAY',lane:'DRAW / LANELET',pair:'PICK / LEFT + RIGHT'}[state.mode];canvas.style.cursor=state.mode==='select'?'default':'crosshair';}
@@ -562,6 +587,7 @@ async function finishDraw(){if(state.loading)return;const l=active(),changes=[];
  }catch(error){notify(error.message);}}
 function exportBlob(layer){
  const patches=[],added={node:[],way:[],relation:[]};for(const e of layer.dirty.values()){if(e.start<0){if(!e.deleted)added[e.kind].push(elementXML(layer,e)+'\n');}else patches.push({start:e.start,end:e.end,text:e.deleted?'':elementXML(layer,e)});}
+ for(const range of layer.duplicateRanges)patches.push({...range,text:''});
  for(const kind of kinds)if(added[kind].length)patches.push({start:layer.insert[kind],end:layer.insert[kind],text:'\n'+added[kind].join('')});
  // Bounds are optional; omit stale bounds after coordinate or node edits.
  if([...layer.dirty.values()].some(e=>e.kind==='node'))for(const b of layer.boundsRanges)patches.push({...b,text:''});

@@ -58,17 +58,14 @@
 #define GOAL_REWARD 0.33f
 
 // Actions
-#define NOOP 0
 #define REVERSE_ENGAGE_STEPS 3
 #define MAX_REVERSE_SPEED (5.0f / 3.6f)
 #define REVERSE_REWARD (-0.0005f)
 
-// Dynamics Models
-#define CLASSIC 0
-#define JERK 1
+// Actuator limits
 #define DEFAULT_ACCELERATION_JERK 4.0f  // m/s³
 #define DEFAULT_BRAKE_RELEASE_JERK 10.0f  // m/s³
-#define HARD_BRAKE_JERK (-8.0f)  // m/s³ for the -5 action
+#define HARD_BRAKE_JERK (-8.0f)  // m/s³ for maximum braking
 #define DEFAULT_STEERING_JERK 3.0f  // rad/s²
 
 // collision state
@@ -105,7 +102,6 @@
 // Observation Space Constants
 #define MAX_SPEED 27.7f
 #define DEFAULT_SPEED_LIMIT (50.0f / 3.6f) // Lane speed limit in m/s.
-#define MAX_VEH_LEN 30.0f
 #define MAX_VEH_WIDTH 15.0f
 #define MAX_VEH_HEIGHT 10.0f
 #define MIN_REL_GOAL_COORD -1000.0f
@@ -121,8 +117,8 @@
 #define MAX_EXPORT_STEPS 1000
 #define MAX_REPLAY_OBSERVATION_AGENTS 64  // Trajectories include every policy slot.
 #define REPLAY_ACTION_COMPONENT_COUNT 2
-#define REPLAY_ACTION_ACCELERATION_IDX 0
-#define REPLAY_ACTION_STEERING_IDX 1
+#define REPLAY_ACTION_JERK_LONG_IDX 0
+#define REPLAY_ACTION_JERK_LAT_IDX 1
 #define REPLAY_REWARD_COMPONENT_COUNT 13
 
 #define REWARD_COMPONENT_GOAL 0
@@ -146,10 +142,6 @@
 #define LATERAL_OFFSET_BINS 100
 #define LANE_CENTER_OFFSET_BUCKETS (LANE_CENTER_BIAS_BINS * LATERAL_OFFSET_BINS)
 #define SPEED_COUNT_BINS 100
-
-// Jerk action space (for JERK dynamics model)
-static const float JERK_LONG[4] = {-15.0f, -4.0f, 0.0f, 4.0f};
-static const float JERK_LAT[3] = {-4.0f, 0.0f, 4.0f};
 
 static const float offsets[4][2] = {
         {-1, 1},  // top-left
@@ -483,8 +475,8 @@ struct Drive {
     int* stop_line_counts;
     int* comfort_violation_counts;
     int* lane_center_offset_counts;
-    int* acceleration_action_counts;
-    int* steering_action_counts;
+    int longitudinal_jerk_action_counts[JERK_LONG_BINS];
+    int lateral_jerk_action_counts[JERK_LAT_BINS];
     int* speed_counts;
     int num_agents;
     int active_agent_count;
@@ -514,7 +506,6 @@ struct Drive {
     int* expert_static_car_indices;
     int timestep;
     int init_steps;
-    int dynamics_model;
     GridMap* grid_map;
     int* neighbor_offsets;
     float reward_vehicle_collision;
@@ -907,14 +898,14 @@ static inline void record_speed_count(Drive* env, Entity* agent) {
     env->speed_counts[speed_bin]++;
 }
 
-static inline void record_discrete_classic_action(
-    Drive* env, int agent_slot, int acceleration_index, int steering_index) {
-    if (acceleration_index >= 0 && acceleration_index < CLASSIC_ACCELERATION_ACTION_BINS) {
-        env->acceleration_action_counts[acceleration_index]++;
-    }
-    if (steering_index >= 0 && steering_index < CLASSIC_STEERING_ACTION_BINS) {
-        env->steering_action_counts[steering_index]++;
-    }
+static inline bool valid_jerk_indices(int longitudinal, int lateral) {
+    return (unsigned)longitudinal < JERK_LONG_BINS && (unsigned)lateral < JERK_LAT_BINS;
+}
+
+static inline void record_discrete_jerk_action(
+    Drive* env, int agent_slot, int longitudinal_index, int lateral_index) {
+    env->longitudinal_jerk_action_counts[longitudinal_index]++;
+    env->lateral_jerk_action_counts[lateral_index]++;
 
     if (!env->export_replay_enabled ||
         env->export_log.action_indices == NULL ||
@@ -925,8 +916,8 @@ static inline void record_discrete_classic_action(
 
     size_t export_idx =
         ((size_t)agent_slot * env->export_log.capacity + (size_t)env->timestep) * REPLAY_ACTION_COMPONENT_COUNT;
-    env->export_log.action_indices[export_idx + REPLAY_ACTION_ACCELERATION_IDX] = acceleration_index;
-    env->export_log.action_indices[export_idx + REPLAY_ACTION_STEERING_IDX] = steering_index;
+    env->export_log.action_indices[export_idx + REPLAY_ACTION_JERK_LONG_IDX] = longitudinal_index;
+    env->export_log.action_indices[export_idx + REPLAY_ACTION_JERK_LAT_IDX] = lateral_index;
 }
 
 
@@ -1246,18 +1237,10 @@ Entity* load_map_binary(const char* filename, Drive* env) {
     return entities;
 }
 
-static void clear_action_queue(const Drive* env, Entity* agent) {
+static void clear_action_queue(Entity* agent) {
     agent->reverse_steps = 0;
-    float longitudinal = 0.0f, lateral = 0.0f;
-    if (env->action_type != 1) {
-        longitudinal = env->dynamics_model == CLASSIC ? 3.0f : 2.0f;
-        lateral = env->dynamics_model == CLASSIC ? 6.0f : 1.0f;
-    }
     agent->action_queue_head = 0;
-    for (int i = 0; i < ACTION_QUEUE_CAPACITY; i++) {
-        agent->action_queue[i][0] = longitudinal;
-        agent->action_queue[i][1] = lateral;
-    }
+    memset(agent->action_queue, 0, sizeof(agent->action_queue));
 }
 
 static int sample_action_delay_steps(void) {
@@ -1271,13 +1254,13 @@ static int sample_action_delay_steps(void) {
     return sample % choices;
 }
 
-static void reset_action_delay(const Drive* env, Entity* agent) {
+static void reset_action_delay(Entity* agent) {
     agent->acceleration_delay_steps = sample_action_delay_steps();
     agent->steering_delay_steps = sample_action_delay_steps();
-    clear_action_queue(env, agent);
+    clear_action_queue(agent);
 }
 
-static void delay_agent_action(Entity* agent, float action[2]) {
+static void delay_actuator_requests(Entity* agent, float action[2]) {
     int head = agent->action_queue_head;
     agent->action_queue[head][0] = action[0];
     agent->action_queue[head][1] = action[1];
@@ -1288,8 +1271,8 @@ static void delay_agent_action(Entity* agent, float action[2]) {
     agent->action_queue_head = (head + 1) % ACTION_QUEUE_CAPACITY;
 }
 
-static inline int drive_observation_size(const Drive* env) {
-    return drive_ego_features(env->dynamics_model) + (MAX_VISIBLE_AGENTS - 1) * 7
+static inline int drive_observation_size(void) {
+    return EGO_FEATURES + (MAX_VISIBLE_AGENTS - 1) * 7
         + MAX_ROAD_SEGMENT_OBSERVATIONS * 7;
 }
 
@@ -1329,12 +1312,17 @@ static void reset_hidden_vehicles(Entity* agent) {
 }
 
 static inline void reset_dynamics(Entity* agent) {
+    agent->desired_a_long = 0.0f;
+    agent->desired_a_lat = 0.0f;
     agent->a_long = 0.0f;
     agent->a_lat = 0.0f;
     agent->jerk_long = 0.0f;
     agent->jerk_lat = 0.0f;
     agent->last_acceleration_command = 0.0f;
     agent->acceleration_peak = 0.0f;
+    // Static maps leave both gains unset. Preserve sampled gains across resets.
+    if (agent->acceleration_gain == 0.0f) agent->acceleration_gain = 1.0f;
+    if (agent->steering_gain == 0.0f) agent->steering_gain = 1.0f;
     if (agent->acceleration_jerk <= 0.0f)
         agent->acceleration_jerk = DEFAULT_ACCELERATION_JERK;
     if (agent->brake_release_jerk <= 0.0f)
@@ -1410,7 +1398,7 @@ void set_start_position(Drive* env){
         reset_dynamics(e);
         if (e->wheelbase == 0.0f) e->wheelbase = 0.6f * e->length;
         if (is_active) {
-            reset_action_delay(env, e);
+            reset_action_delay(e);
             reset_ego_history(e);
         }
     }
@@ -3207,13 +3195,11 @@ void init(Drive* env){
     env->stop_line_counts = (int*)calloc(COEFFICIENT_COUNT_BINS, sizeof(int));
     env->comfort_violation_counts = (int*)calloc(COEFFICIENT_COUNT_BINS, sizeof(int));
     env->lane_center_offset_counts = (int*)calloc(LANE_CENTER_OFFSET_BUCKETS, sizeof(int));
-    env->acceleration_action_counts = (int*)calloc(CLASSIC_ACCELERATION_ACTION_BINS, sizeof(int));
-    env->steering_action_counts = (int*)calloc(CLASSIC_STEERING_ACTION_BINS, sizeof(int));
     env->speed_counts = (int*)calloc(SPEED_COUNT_BINS, sizeof(int));
 }
 
 static void saveAgentObservationsReplayToFile(Drive* env) {
-    int max_obs = drive_observation_size(env);
+    int max_obs = drive_observation_size();
 
     float (*obs)[env->export_log.capacity][max_obs] = (float(*)[env->export_log.capacity][max_obs]) env->export_log.observations;
     float (*reward_components)[env->export_log.capacity][REPLAY_REWARD_COMPONENT_COUNT] =
@@ -3443,8 +3429,6 @@ void c_close(Drive* env){
     free(env->stop_line_counts);
     free(env->comfort_violation_counts);
     free(env->lane_center_offset_counts);
-    free(env->acceleration_action_counts);
-    free(env->steering_action_counts);
     free(env->speed_counts);
     if (env->static_road_map) {
         release_static_road_map(env->static_road_map);
@@ -3482,7 +3466,7 @@ void c_close(Drive* env){
 
 void allocate(Drive* env){
     init(env);
-    int max_obs = drive_observation_size(env);
+    int max_obs = drive_observation_size();
     env->observations = (float*)calloc(env->active_agent_count*max_obs, sizeof(float));
     env->actions = (float*)calloc(env->active_agent_count*2, sizeof(float));
     env->rewards = (float*)calloc(env->active_agent_count, sizeof(float));
@@ -3504,21 +3488,8 @@ float normalize_value(float value, float min, float max){
 }
 
 static inline float comfort_penalty_multiplier(float acceleration) {
-    // Negative inputs represent braking, which only incurs a penalty below -3 m/s².
-    if (acceleration < -3.0f || acceleration >= 1.5f) return 1.0f;
+    if (acceleration < -4.0f || acceleration > 1.5f) return 1.0f;
     return 0.0f;
-}
-
-// Continuous controls use the same offsets at the discrete command values.
-static inline float interpolate_action_shift(float command, const float* values, const float* shifts, int count) {
-    if (command <= values[0]) return shifts[0];
-    for (int i = 1; i < count; i++) {
-        if (command < values[i]) {
-            float t = (command - values[i - 1]) / (values[i] - values[i - 1]);
-            return shifts[i - 1] + t * (shifts[i] - shifts[i - 1]);
-        }
-    }
-    return shifts[count - 1];
 }
 
 static inline float noisy_acceleration(const Entity* agent, float acceleration) {
@@ -3527,7 +3498,7 @@ static inline float noisy_acceleration(const Entity* agent, float acceleration) 
     return acceleration == 0.0f ? noise : acceleration * (1.0f + noise);
 }
 
-static inline float classic_steering_rate_limit(const Entity* agent, float target) {
+static inline float steering_rate_limit(const Entity* agent, float target) {
     if (agent->low_steering_rate <= 0.0f || agent->high_steering_rate <= 0.0f) return 0.33f;
     float error = fabsf(target - agent->steering_angle);
     float span = agent->high_steering_rate_error - agent->low_steering_rate_error;
@@ -3685,235 +3656,125 @@ static inline float step_acceleration(Entity* agent, float speed, float command,
     return speed;
 }
 
-static inline bool can_reverse(const Drive* env, const Entity* agent) {
-    // Only classic discrete controls have the -5 command.
-    return agent->reverse_enabled && agent->type == VEHICLE &&
-        env->dynamics_model == CLASSIC && env->action_type != 1;
+static inline bool can_reverse(const Entity* agent) {
+    return agent->reverse_enabled && agent->type == VEHICLE;
 }
 
-void move_dynamics(Drive* env, int action_idx, int agent_idx){
+static inline float integrate_desired_acceleration(float desired, float jerk, float dt, float low, float high) {
+    float next = desired + jerk * dt;
+    // Make zero reachable even when the current target is not a multiple of the step.
+    if (desired * next < 0.0f || fabsf(next) < 1e-6f) return 0.0f;
+    return clip(next, low, high);
+}
+
+static inline float desired_steering_angle(const Entity* agent, float speed_squared) {
+    float curvature = agent->desired_a_lat / fmaxf(speed_squared, 1e-5f);
+    return clip(atanf(curvature * agent->wheelbase), -MAX_STEERING_ANGLE, MAX_STEERING_ANGLE);
+}
+
+// Apply physical setpoints (m/s² and radians) through the two independent actuators.
+static void step_vehicle(Drive* env, int action_idx, Entity* agent, float speed,
+                         float acceleration, float steering) {
+    float request[2] = {acceleration, steering};
+    delay_actuator_requests(agent, request);
+    acceleration = request[0];
+    steering = request[1];
+    // Check the unscaled request so the gain cannot change reverse engagement.
+    bool hard_braking = acceleration == MIN_DESIRED_A_LONG;
+    bool hard_braking_at_rest = speed == 0.0f && hard_braking;
+    if (!can_reverse(agent)) {
+        agent->reverse_steps = 0;
+    } else if (agent->reverse_steps < REVERSE_ENGAGE_STEPS) {
+        agent->reverse_steps = hard_braking_at_rest ? agent->reverse_steps + 1 : 0;
+    }
+    bool reversing = agent->reverse_steps == REVERSE_ENGAGE_STEPS;
+    if (reversing && acceleration < 0.0f) acceleration = -1.0f;
+    acceleration *= agent->acceleration_gain;
+    float travel;
+    float new_speed = step_acceleration(agent, reversing ? -speed : speed, acceleration,
+                                        reversing, hard_braking, env->dt, &travel);
+    const float actual_long = agent->a_long;
+    if (reversing && new_speed == 0.0f) agent->reverse_steps = 0;
+    env->logs[action_idx].avg_distance_driven_per_agent += fabsf(travel);
+
+    steering *= agent->steering_gain;
+    step_steering(agent, steering, steering_rate_limit(agent, steering), env->dt);
+    // Apply the grip limit below only to the curvature used for motion.
+    steering = agent->steering_angle;
+
+    float beta = tanh(.5*tanf(steering));
+
+    float max_acceleration = acceleration_limit(agent);
+    float max_lateral_acceleration = sqrtf(fmaxf(0.0f, max_acceleration*max_acceleration - actual_long*actual_long));
+    float a_lat = new_speed * new_speed * cosf(beta)*tanf(steering) / agent->wheelbase;
+    if (fabsf(a_lat) > max_lateral_acceleration) {
+        steering = copysignf(atanf(max_lateral_acceleration / new_speed / new_speed * agent->wheelbase), steering);
+        beta = tanh(.5*tanf(steering));
+        a_lat = new_speed * new_speed * cosf(beta)*tanf(steering) / agent->wheelbase;
+    }
+
+    agent->jerk_lat = (a_lat - agent->a_lat) / env->dt;
+    agent->a_lat = a_lat;
+
+    // The end speed sets velocity, while the integrated distance sets pose.
+    float dir_x = cosf(agent->heading + beta);
+    float dir_y = sinf(agent->heading + beta);
+    agent->x += travel * dir_x;
+    agent->y += travel * dir_y;
+    agent->heading += travel * cosf(beta) * tanf(steering) / agent->wheelbase;
+    agent->heading_x = cosf(agent->heading);
+    agent->heading_y = sinf(agent->heading);
+    agent->vx = new_speed * dir_x;
+    agent->vy = new_speed * dir_y;
+
+    // Score only actual acceleration after actuator and grip limits.
+    float longitudinal_multiplier = (reversing || hard_braking_at_rest)
+        ? 0.0f : comfort_penalty_multiplier(actual_long);
+    float lateral_multiplier = comfort_penalty_multiplier(fabsf(a_lat));
+    int comfort_violations = (longitudinal_multiplier > 0.0f) + (lateral_multiplier > 0.0f);
+    if (comfort_violations > 0) {
+        int comfort_bin = clipped_scaled_bin(agent->comfort_reward_coefficient, 10000.0f, COEFFICIENT_COUNT_BINS);
+        env->comfort_violation_counts[comfort_bin] += comfort_violations;
+    }
+
+    float comfort_reward = -agent->comfort_reward_coefficient *
+        (longitudinal_multiplier + lateral_multiplier);
+    env->rewards[action_idx] += comfort_reward;
+    record_reward_component(env, action_idx, REWARD_COMPONENT_COMFORT, comfort_reward);
+}
+
+void move_dynamics(Drive* env, int action_idx, int agent_idx) {
     Entity* agent = &env->entities[agent_idx];
-    float action[2];
+    float jerk_long, jerk_lat;
     if (env->action_type == 1) {
         const float (*issued)[2] = (const float(*)[2])env->actions;
-        action[0] = issued[action_idx][0];
-        action[1] = issued[action_idx][1];
+        float longitudinal = clip(issued[action_idx][0], -1.0f, 1.0f);
+        float lateral = clip(issued[action_idx][1], -1.0f, 1.0f);
+        jerk_long = longitudinal * (longitudinal < 0 ? -JERK_LONG[0] : JERK_LONG[JERK_LONG_BINS - 1]);
+        jerk_lat = lateral * JERK_LAT[JERK_LAT_BINS - 1];
     } else {
         const int (*issued)[2] = (const int(*)[2])env->actions;
-        action[0] = issued[action_idx][0];
-        action[1] = issued[action_idx][1];
-        if (env->dynamics_model == CLASSIC) {
-            // Logs/replays describe the issued policy action, as before. Only
-            // the dynamics consume a delayed command; the input buffer is read-only.
-            record_discrete_classic_action(env, action_idx, issued[action_idx][0], issued[action_idx][1]);
-        }
-    }
-    // Preserve the selected command before delay, shifts, or actuator limits.
-    // Continuous actions already use these normalized units.
-    float longitudinal = action[0], lateral = action[1];
-    const float acceleration_scale = ACCELERATION_VALUES[CLASSIC_ACCELERATION_ACTION_BINS - 1];
-    const float steering_scale = STEERING_VALUES[CLASSIC_STEERING_ACTION_BINS - 1];
-    const float speed_squared = agent->vx * agent->vx + agent->vy * agent->vy;
-    const float speed = sqrtf(speed_squared);
-    int changed_actions = 0;
-    float action_penalty = 0.0f;
-    if (env->dynamics_model == CLASSIC) {
-        int previous = (agent->ego_history_head + EGO_HISTORY_CAPACITY - 1) % EGO_HISTORY_CAPACITY;
-        const float* sample = agent->ego_history[previous];
-        if (env->action_type != 1) {
-            longitudinal = ACCELERATION_VALUES[(int)action[0]] / acceleration_scale;
-            lateral = STEERING_VALUES[(int)action[1]] / steering_scale;
-        }
-        // Convert history deltas back to m/s² and radians, then divide by the full spans.
-        // Below 1 km/h at the start of the step, only steering changes count.
-        float delta_acceleration = speed < 1.0f / 3.6f ? 0.0f : fabsf(longitudinal - sample[5]) * acceleration_scale;
-        float delta_steering = fabsf(lateral - sample[6]) * steering_scale;
-        changed_actions = (delta_acceleration > 0.0f) + (delta_steering > 0.0f);
-        action_penalty = 0.2f * (delta_acceleration / (acceleration_scale - ACCELERATION_VALUES[0])
-            + delta_steering / (steering_scale - STEERING_VALUES[0]));
-    } else if (env->action_type != 1) {
-        longitudinal = JERK_LONG[(int)action[0]];
-        longitudinal /= longitudinal < 0 ? 15.0f : 4.0f;
-        lateral = JERK_LAT[(int)action[1]] / 4.0f;
+        int longitudinal = issued[action_idx][0], lateral = issued[action_idx][1];
+        if (!valid_jerk_indices(longitudinal, lateral)) RAISE_BOUNDS_ERROR();
+        record_discrete_jerk_action(env, action_idx, longitudinal, lateral);
+        jerk_long = JERK_LONG[longitudinal];
+        jerk_lat = JERK_LAT[lateral];
     }
     agent->prev_x = agent->x;
     agent->prev_y = agent->y;
-    record_ego_history(agent, longitudinal, lateral);
-    delay_agent_action(agent, action);
+    record_ego_history(agent,
+        jerk_long / (jerk_long < 0 ? -JERK_LONG[0] : JERK_LONG[JERK_LONG_BINS - 1]),
+        jerk_lat / JERK_LAT[JERK_LAT_BINS - 1]);
 
-    if (env->dynamics_model == CLASSIC) {
-        // Classic dynamics model
-        float acceleration, acceleration_shift, steering;
-
-        if (env->action_type == 1) { // continuous
-            acceleration = action[0] * acceleration_scale;
-            steering = action[1] * steering_scale;
-            acceleration_shift = interpolate_action_shift(acceleration, ACCELERATION_VALUES,
-                agent->acceleration_shifts, CLASSIC_ACCELERATION_ACTION_BINS);
-            steering += interpolate_action_shift(steering, STEERING_VALUES,
-                agent->steering_shifts, CLASSIC_STEERING_ACTION_BINS);
-        } else { // discrete
-            int acceleration_index = (int)action[0];
-            int steering_index = (int)action[1];
-            acceleration = ACCELERATION_VALUES[acceleration_index];
-            acceleration_shift = agent->acceleration_shifts[acceleration_index];
-            steering = STEERING_VALUES[steering_index] + agent->steering_shifts[steering_index];
-        }
-        // Check the delayed command before its shift and friction. Braking to a stop
-        // still counts as hard braking while moving.
-        bool hard_braking = acceleration == ACCELERATION_VALUES[0];
-        bool hard_braking_at_rest = speed_squared == 0.0f && hard_braking;
-        if (!can_reverse(env, agent)) {
-            agent->reverse_steps = 0;
-        } else if (agent->reverse_steps < REVERSE_ENGAGE_STEPS) {
-            agent->reverse_steps = hard_braking_at_rest ? agent->reverse_steps + 1 : 0;
-        }
-        bool reversing = agent->reverse_steps == REVERSE_ENGAGE_STEPS;
-        if (reversing && acceleration < 0.0f) acceleration = -1.0f;
-        else acceleration += acceleration_shift;
-        float travel;
-        float new_speed = step_acceleration(agent, reversing ? -speed : speed, acceleration,
-                                            reversing, hard_braking, env->dt, &travel);
-        acceleration = agent->a_long;
-        if (reversing && new_speed == 0.0f) agent->reverse_steps = 0;
-        env->logs[action_idx].avg_distance_driven_per_agent += fabsf(travel);
-
-        step_steering(agent, steering, classic_steering_rate_limit(agent, steering), env->dt);
-        // Apply the grip limit below only to the curvature used for motion.
-        steering = agent->steering_angle;
-
-        // Current state
-        float x = agent->x;
-        float y = agent->y;
-        float heading = agent->heading;
-
-        // Compute yaw rate
-        float beta = tanh(.5*tanf(steering));
-
-        float max_acceleration = acceleration_limit(agent);
-        float max_lateral_acceleration = sqrtf(fmaxf(0.0f, max_acceleration*max_acceleration-acceleration*acceleration));
-        float a_lat = new_speed * new_speed * cosf(beta)*tanf(steering) / agent->wheelbase;
-        if (fabsf(a_lat) > max_lateral_acceleration) {
-            steering = copysignf(atanf(max_lateral_acceleration / new_speed / new_speed * agent->wheelbase), steering);
-            beta = tanh(.5*tanf(steering));
-            a_lat = new_speed * new_speed * cosf(beta)*tanf(steering) / agent->wheelbase;
-        }
-
-        // The end speed sets velocity, while the integrated distance sets pose.
-        float dir_x = cosf(heading + beta);
-        float dir_y = sinf(heading + beta);
-        x += travel * dir_x;
-        y += travel * dir_y;
-        heading += travel * cosf(beta) * tanf(steering) / agent->wheelbase;
-
-        // Apply updates to the agent's state
-        agent->x = x;
-        agent->y = y;
-        agent->heading = heading;
-        agent->heading_x = cosf(heading);
-        agent->heading_y = sinf(heading);
-        agent->vx = new_speed * dir_x;
-        agent->vy = new_speed * dir_y;
-
-        float longitudinal_multiplier = (reversing || hard_braking_at_rest)
-            ? 0.0f : comfort_penalty_multiplier(acceleration);
-        float lateral_multiplier = comfort_penalty_multiplier(fabsf(a_lat));
-        int comfort_violations = changed_actions + (longitudinal_multiplier > 0.0f) + (lateral_multiplier > 0.0f);
-        if (comfort_violations > 0) {
-            int comfort_bin = clipped_scaled_bin(agent->comfort_reward_coefficient, 10000.0f, COEFFICIENT_COUNT_BINS);
-            env->comfort_violation_counts[comfort_bin] += comfort_violations;
-        }
-
-        float comfort_reward = -agent->comfort_reward_coefficient *
-            (longitudinal_multiplier + lateral_multiplier + action_penalty);
-        env->rewards[action_idx] += comfort_reward;
-        record_reward_component(env, action_idx, REWARD_COMPONENT_COMFORT, comfort_reward);
-    } else {
-        // JERK dynamics model
-        // Extract action components
-        float a_long, a_lat;
-        if (env->action_type == 1) { // continuous
-            // Asymmetric scaling for longitudinal jerk to match discrete action space
-            // Discrete: JERK_LONG = [-15, -4, 0, 4] (more braking than acceleration)
-            float a_long_action = action[0];  // [-1, 1]
-            if (a_long_action < 0) {
-                a_long = a_long_action * (-JERK_LONG[0]);  // Negative: [-1, 0] → [-15, 0] (braking)
-            } else {
-                a_long = a_long_action * JERK_LONG[3];   // Positive: [0, 1] → [0, 4] (acceleration)
-            }
-
-            // Symmetric scaling for lateral jerk
-            a_lat = action[1] * JERK_LAT[2];
-        } else { // discrete
-            int a_long_idx = (int)action[0];
-            int a_lat_idx = (int)action[1];
-            a_long = JERK_LONG[a_long_idx];
-            a_lat = JERK_LAT[a_lat_idx];
-        }
-
-        // Calculate new acceleration
-        float a_long_new = agent->a_long + a_long * env->dt;
-        float a_lat_new = agent->a_lat + a_lat * env->dt;
-
-        // Make it easy to stop with 0 accel
-        if (agent->a_long * a_long_new < 0) {
-            a_long_new = 0.0f;
-        } else {
-            a_long_new = clip(a_long_new, -5.0f, 2.5f);
-        }
-
-        if (agent->a_lat * a_lat_new < 0) {
-            a_lat_new = 0.0f;
-        } else {
-            a_lat_new = clip(a_lat_new, -4.0f, 4.0f);
-        }
-
-        // Jerk actions have no -5 acceleration command to engage reverse.
-        // Keep per-step noise out of the accumulated jerk state.
-        float acceleration = noisy_acceleration(agent, 0.5f * (a_long_new + agent->a_long));
-        float v_new = clip(speed + acceleration * env->dt, 0.0f, 20.0f);
-
-        // Calculate new steering angle
-        float signed_curvature = a_lat_new / fmaxf(v_new * v_new, 1e-5f);
-        signed_curvature = copysignf(fmaxf(fabsf(signed_curvature), 1e-5f), signed_curvature);
-        float steering_angle = atanf(signed_curvature * agent->wheelbase);
-        step_steering(agent, clip(steering_angle, -0.55f, 0.55f), 0.6f, env->dt);
-
-        // Update curvature and accel to account for limited steering
-        signed_curvature = tanf(agent->steering_angle) / agent->wheelbase;
-        a_lat_new = v_new * v_new * signed_curvature;
-
-        // Calculate resulting movement using bicycle dynamics
-        float d = 0.5f * (v_new + speed) * env->dt;
-        float theta = d * signed_curvature;
-        float dx_local, dy_local;
-
-        if (fabsf(signed_curvature) < 1e-5f || fabsf(theta) < 1e-5f) {
-            dx_local = d;
-            dy_local = 0.0f;
-        } else {
-            dx_local = sinf(theta) / signed_curvature;
-            dy_local = (1.0f - cosf(theta)) / signed_curvature;
-        }
-
-        float dx = dx_local * agent->heading_x - dy_local * agent->heading_y;
-        float dy = dx_local * agent->heading_y + dy_local * agent->heading_x;
-
-        // Update everything
-        agent->x += dx;
-        agent->y += dy;
-        agent->jerk_long = (a_long_new - agent->a_long) / env->dt;
-        agent->jerk_lat = (a_lat_new - agent->a_lat) / env->dt;
-        agent->a_long = a_long_new;
-        agent->a_lat = a_lat_new;
-        agent->heading = normalize_heading(agent->heading + theta);
-        agent->heading_x = cosf(agent->heading);
-        agent->heading_y = sinf(agent->heading);
-        agent->vx = v_new * agent->heading_x;
-        agent->vy = v_new * agent->heading_y;
-    }
-
-    return;
+    // Integrate policy commands immediately. Only the physical actuator requests
+    // are delayed, so lag, wheel travel, noise and grip never feed back into the targets.
+    agent->desired_a_long = integrate_desired_acceleration(agent->desired_a_long, jerk_long, env->dt,
+        MIN_DESIRED_A_LONG, MAX_DESIRED_A_LONG);
+    agent->desired_a_lat = integrate_desired_acceleration(agent->desired_a_lat, jerk_lat, env->dt,
+        -MAX_DESIRED_A_LAT, MAX_DESIRED_A_LAT);
+    const float speed_squared = agent->vx * agent->vx + agent->vy * agent->vy;
+    step_vehicle(env, action_idx, agent, sqrtf(speed_squared), agent->desired_a_long,
+                 desired_steering_angle(agent, speed_squared));
 }
 
 // A separate actor index is rebuilt from current positions for each observation
@@ -4280,15 +4141,19 @@ static void write_ego_observation(const Drive* env, const Entity* e, float* obs)
     obs[7] = e->lane_align_reward_coefficient;
     obs[8] = e->speed_limit_coefficient;
     obs[9] = e->lane_center_bias;
-    // Current speed, steering angle, maximum speed, reverse permission and dimensions.
+    // Actual speed and steering, followed by the two current policy targets.
     obs[10] = signed_speed(e) / MAX_SPEED;
-    obs[11] = e->steering_angle / 0.667f;
-    obs[12] = e->max_speed == 0.0f ? 1.0f : fminf(e->max_speed / MAX_SPEED, 1.0f);
-    obs[EGO_REVERSE_ENABLED_IDX] = can_reverse(env, e);
-    obs[14] = e->width / MAX_VEH_WIDTH;
-    obs[15] = e->length / MAX_VEH_LEN;
+    obs[11] = e->steering_angle / MAX_STEERING_ANGLE;
+    obs[EGO_DESIRED_A_LONG_IDX] = e->desired_a_long /
+        (e->desired_a_long < 0 ? -MIN_DESIRED_A_LONG : MAX_DESIRED_A_LONG);
+    obs[EGO_DESIRED_A_LAT_IDX] = e->desired_a_lat / MAX_DESIRED_A_LAT;
+    obs[EGO_MAX_SPEED_IDX] = e->max_speed == 0.0f ? 1.0f : fminf(e->max_speed / MAX_SPEED, 1.0f);
+    obs[EGO_REVERSE_ENABLED_IDX] = can_reverse(e);
+    obs[EGO_WIDTH_IDX] = e->width / MAX_VEH_WIDTH;
+    obs[EGO_LENGTH_IDX] = e->length / MAX_VEH_LEN;
+    obs[EGO_WHEELBASE_IDX] = e->wheelbase / MAX_VEH_LEN;
     // Goal radius, arrival speed limit, geometry and remaining-goal flags.
-    obs[16] = e->goal_radius / 3.0f;
+    obs[EGO_GOAL_RADIUS_IDX] = e->goal_radius / 3.0f;
     obs[EGO_GOAL_SPEED_IDX] = e->goal_speed / MAX_GOAL_SPEED;
     float* goals = obs + EGO_GOAL_START;
     float dx = e->goal_position_x - e->x, dy = e->goal_position_y - e->y;
@@ -4313,7 +4178,7 @@ static void write_ego_observation(const Drive* env, const Entity* e, float* obs)
         ? e->metrics_array[LANE_LATERAL_OFFSET_IDX] / 4.0f : 0.0f;
     obs[EGO_LANE_START + 2] = (e->current_lane_idx >= 0 && e->current_lane_idx < env->num_roads
         ? road_speed_limit(&env->static_road_entities[e->current_lane_idx]) : DEFAULT_SPEED_LIMIT) / MAX_SPEED;
-    // Ten past poses (XY and heading cos/sin), speeds and selected commands.
+    // Ten past poses (XY and heading cos/sin), speeds and issued jerk commands.
     float* history = obs + EGO_HISTORY_START;
     int index = e->ego_history_head;
     for (int k = 0; k < 10; k++) {
@@ -4335,11 +4200,6 @@ static void write_ego_observation(const Drive* env, const Entity* e, float* obs)
         int lag = 20 + 10*k;
         int index = (e->ego_history_head + EGO_HISTORY_CAPACITY - lag) % EGO_HISTORY_CAPACITY;
         history[50 + k] = e->ego_history[index][4] / MAX_SPEED;
-    }
-    if (env->dynamics_model == JERK) {
-        obs[CLASSIC_EGO_FEATURES] = e->steering_angle / M_PI;
-        obs[CLASSIC_EGO_FEATURES + 1] = e->a_long < 0 ? e->a_long / (-JERK_LONG[0]) : e->a_long / JERK_LONG[3];
-        obs[CLASSIC_EGO_FEATURES + 2] = e->a_lat / JERK_LAT[2];
     }
 }
 
@@ -4572,8 +4432,8 @@ void compute_observations(Drive* env, ActorObservationGrid* actor_grid) {
     free(actor_grid->actors);
     actor_grid->actors = NULL;
     prepare_observed_actors(env, actor_grid);
-    int ego_dim = drive_ego_features(env->dynamics_model);
-    int max_obs = drive_observation_size(env);
+    int ego_dim = EGO_FEATURES;
+    int max_obs = drive_observation_size();
     RoadObservationNeighborhood scratch = {0};
     float (*observations)[max_obs] = (float(*)[max_obs])env->observations;
     float row[max_obs];
@@ -4869,7 +4729,7 @@ void c_reset(Drive* env){
             calloc((size_t)env->num_traffic_lights * env->export_log.capacity, sizeof(int));
 
         size_t agent_steps = (size_t)env->export_log.num_agents * env->export_log.capacity;
-        int max_obs = drive_observation_size(env);
+        int max_obs = drive_observation_size();
         env->export_log.observations = calloc(agent_steps * max_obs, sizeof(float));
         env->export_log.reward_components =
             calloc(agent_steps * REPLAY_REWARD_COMPONENT_COUNT, sizeof(float));
@@ -4965,7 +4825,7 @@ void respawn_agent(Drive* env, int agent_idx){
     env->entities[agent_idx].current_lane_idx = -1;
     reset_dynamics(&env->entities[agent_idx]);
     env->entities[agent_idx].multi_goal_idx = 0;
-    clear_action_queue(env, &env->entities[agent_idx]);
+    clear_action_queue(&env->entities[agent_idx]);
     reset_ego_history(&env->entities[agent_idx]);
     reset_hidden_vehicles(&env->entities[agent_idx]);
 }
@@ -5450,8 +5310,8 @@ void draw_agent_obs(Drive* env, int agent_index, int mode, int obs_only, int las
         return;
     }
 
-    int ego_dim = drive_ego_features(env->dynamics_model);
-    int max_obs = drive_observation_size(env);
+    int ego_dim = EGO_FEATURES;
+    int max_obs = drive_observation_size();
     float (*observations)[max_obs] = (float(*)[max_obs])env->observations;
     float* agent_obs = &observations[agent_index][0];
     // self
@@ -6230,23 +6090,16 @@ void c_render(Drive* env) {
         client->camera.target.y,
         client->camera.target.z), 10, 30, 20, PUFF_WHITE);
     DrawText(TextFormat("Timestep: %d", env->timestep), 10, 50, 20, PUFF_WHITE);
-    // acceleration & steering
     int human_idx = env->active_agent_indices[env->human_agent_idx];
     DrawText(TextFormat("Controlling Agent: %d", env->human_agent_idx), 10, 70, 20, PUFF_WHITE);
     DrawText(TextFormat("Agent Index: %d", human_idx), 10, 90, 20, PUFF_WHITE);
-    // Controls help
-    DrawText("Controls: W/S - Accelerate/Brake, A/D - Steer, 1-4 - Switch Agent",
+    DrawText("Controls: W/S - Longitudinal jerk, A/D - Lateral jerk, Tab - Switch agent",
              10, client->height - 30, 20, PUFF_WHITE);
-    // acceleration & steering
-    if (env->action_type == 1) { // continuous (float)
-        float (*action_array_f)[2] = (float(*)[2])env->actions;
-        DrawText(TextFormat("Acceleration: %.2f", action_array_f[env->human_agent_idx][0]), 10, 110, 20, PUFF_WHITE);
-        DrawText(TextFormat("Steering: %.2f", action_array_f[env->human_agent_idx][1]), 10, 130, 20, PUFF_WHITE);
-    } else { // discrete (int)
-        int (*action_array)[2] = (int(*)[2])env->actions;
-        DrawText(TextFormat("Acceleration: %d", action_array[env->human_agent_idx][0]), 10, 110, 20, PUFF_WHITE);
-        DrawText(TextFormat("Steering: %d", action_array[env->human_agent_idx][1]), 10, 130, 20, PUFF_WHITE);
-    }
+    const Entity* car = &env->entities[human_idx];
+    DrawText(TextFormat("Desired acceleration: %.2f, %.2f m/s^2", car->desired_a_long, car->desired_a_lat),
+             10, 110, 20, PUFF_WHITE);
+    DrawText(TextFormat("Actual acceleration: %.2f, %.2f m/s^2", car->a_long, car->a_lat),
+             10, 130, 20, PUFF_WHITE);
     DrawText(TextFormat("Grid Rows: %d", env->grid_map->grid_rows), 10, 150, 20, PUFF_WHITE);
     DrawText(TextFormat("Grid Cols: %d", env->grid_map->grid_cols), 10, 170, 20, PUFF_WHITE);
     EndDrawing();

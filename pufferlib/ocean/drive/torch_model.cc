@@ -22,18 +22,19 @@
 
 namespace {
 
-constexpr int kJerkDynamics = 1;
 constexpr int kVehicles = 63;
 constexpr int kVehicleDim = 7;
 constexpr int kRoadObjects = 200;
 constexpr int kObjectDim = 7;
+constexpr int64_t kObsDim = EGO_FEATURES + kVehicles * kVehicleDim + kRoadObjects * kObjectDim;
+constexpr int64_t kActionDims[] = {JERK_LONG_BINS, JERK_LAT_BINS};
+constexpr int64_t kActionSize = JERK_LONG_BINS + JERK_LAT_BINS;
 
 using StateDict = std::unordered_map<std::string, torch::Tensor>;
 
 struct ModelOutput {
     std::vector<torch::Tensor> logits;
     torch::Tensor value;
-    torch::Tensor waypoint_means;
 };
 
 torch::Device select_device() {
@@ -163,18 +164,6 @@ int64_t dim0(const StateDict& state, const std::string& key) {
     return require_tensor(state, key).size(0);
 }
 
-int64_t dim1(const StateDict& state, const std::string& key) {
-    return require_tensor(state, key).size(1);
-}
-
-int count_indexed_prefix(const StateDict& state, const std::string& prefix) {
-    int count = 0;
-    while (state.find(prefix + std::to_string(count) + ".attn.in_proj_weight") != state.end()) {
-        count++;
-    }
-    return count;
-}
-
 void load_module_parameters(torch::nn::Module& module, const StateDict& state) {
     torch::NoGradGuard no_grad;
     std::vector<std::string> missing;
@@ -221,13 +210,6 @@ void load_module_parameters(torch::nn::Module& module, const StateDict& state) {
     }
 }
 
-std::vector<int64_t> action_dims_from_size(int64_t action_size, int dynamics_model) {
-    if (dynamics_model == kJerkDynamics || action_size == 7) {
-        return {4, 3};
-    }
-    return {7, action_size - 7};
-}
-
 torch::Tensor select_columns(const torch::Tensor& x, const std::vector<int64_t>& indices) {
     torch::Tensor index = torch::tensor(
         indices,
@@ -250,19 +232,11 @@ torch::Tensor road_one_hot(const torch::Tensor& road_objects) {
 }
 
 struct DrivePolicyImpl : torch::nn::Module {
-    DrivePolicyImpl(
-        int64_t ego_dim_,
-        int64_t input_size_,
-        int64_t hidden_size_,
-        const std::vector<int64_t>& action_dims_)
-        : ego_dim(ego_dim_),
-          input_size(input_size_),
-          hidden_size(hidden_size_),
-          action_dims(action_dims_) {
+    DrivePolicyImpl(int64_t input_size, int64_t hidden_size) {
         ego_encoder = register_module(
             "ego_encoder",
             torch::nn::Sequential(
-                torch::nn::Linear(ego_dim, input_size),
+                torch::nn::Linear(EGO_FEATURES, input_size),
                 torch::nn::LayerNorm(torch::nn::LayerNormOptions({input_size})),
                 torch::nn::Linear(input_size, input_size)));
         road_encoder = register_module(
@@ -284,7 +258,7 @@ struct DrivePolicyImpl : torch::nn::Module {
                 torch::nn::Linear(3 * input_size, hidden_size)));
         actor = register_module(
             "actor",
-            torch::nn::Linear(hidden_size, action_dims[0] + action_dims[1]));
+            torch::nn::Linear(hidden_size, kActionSize));
         value_fn = register_module("value_fn", torch::nn::Linear(hidden_size, 1));
     }
 
@@ -295,13 +269,13 @@ struct DrivePolicyImpl : torch::nn::Module {
 
         torch::Tensor ego_obs = observations.index({
             torch::indexing::Slice(),
-            torch::indexing::Slice(0, ego_dim)});
+            torch::indexing::Slice(0, EGO_FEATURES)});
         torch::Tensor partner_obs = observations.index({
             torch::indexing::Slice(),
-            torch::indexing::Slice(ego_dim, ego_dim + partner_dim)});
+            torch::indexing::Slice(EGO_FEATURES, EGO_FEATURES + partner_dim)});
         torch::Tensor road_obs = observations.index({
             torch::indexing::Slice(),
-            torch::indexing::Slice(ego_dim + partner_dim, ego_dim + partner_dim + road_dim)});
+            torch::indexing::Slice(EGO_FEATURES + partner_dim, EGO_FEATURES + partner_dim + road_dim)});
 
         torch::Tensor partner_objects = partner_obs.view({batch, kVehicles, kVehicleDim});
         torch::Tensor road_objects = road_obs.view({batch, kRoadObjects, kObjectDim});
@@ -321,15 +295,11 @@ struct DrivePolicyImpl : torch::nn::Module {
     ModelOutput decode_actions(const torch::Tensor& hidden) {
         torch::Tensor action = actor->forward(hidden);
         ModelOutput output;
-        output.logits = action.split(action_dims, 1);
+        output.logits = action.split(kActionDims, 1);
         output.value = value_fn->forward(hidden);
         return output;
     }
 
-    int64_t ego_dim;
-    int64_t input_size;
-    int64_t hidden_size;
-    std::vector<int64_t> action_dims;
     torch::nn::Sequential ego_encoder{nullptr};
     torch::nn::Sequential road_encoder{nullptr};
     torch::nn::Sequential partner_encoder{nullptr};
@@ -341,23 +311,12 @@ struct DrivePolicyImpl : torch::nn::Module {
 TORCH_MODULE(DrivePolicy);
 
 struct DriveRecurrentImpl : torch::nn::Module {
-    DriveRecurrentImpl(
-        int64_t ego_dim_,
-        int64_t input_size_,
-        int64_t hidden_size_,
-        const std::vector<int64_t>& action_dims_,
-        int64_t num_agents)
-        : ego_dim(ego_dim_),
-          input_size(input_size_),
-          hidden_size(hidden_size_),
-          action_dims(action_dims_) {
-        policy = register_module(
-            "policy",
-            DrivePolicy(ego_dim, input_size, hidden_size, action_dims));
+    DriveRecurrentImpl(int64_t input_size, int64_t hidden_size_)
+        : hidden_size(hidden_size_) {
+        policy = register_module("policy", DrivePolicy(input_size, hidden_size));
         cell = register_module(
             "cell",
             torch::nn::LSTMCell(torch::nn::LSTMCellOptions(hidden_size, hidden_size)));
-        reset_state(num_agents, torch::Device(torch::kCPU));
     }
 
     void reset_state(int64_t num_agents, const torch::Device& device) {
@@ -373,10 +332,7 @@ struct DriveRecurrentImpl : torch::nn::Module {
         return policy->decode_actions(lstm_h);
     }
 
-    int64_t ego_dim;
-    int64_t input_size;
     int64_t hidden_size;
-    std::vector<int64_t> action_dims;
     DrivePolicy policy{nullptr};
     torch::nn::LSTMCell cell{nullptr};
     torch::Tensor lstm_h;
@@ -426,11 +382,10 @@ struct SceneEncoderBlockImpl : torch::nn::Module {
 TORCH_MODULE(SceneEncoderBlock);
 
 struct SceneEncoderImpl : torch::nn::Module {
-    SceneEncoderImpl(int64_t ego_dim_, int64_t hidden_dim_, int num_blocks)
-        : ego_dim(ego_dim_), hidden_dim(hidden_dim_) {
+    SceneEncoderImpl(int64_t hidden_dim, int num_blocks) {
         constexpr int goal = EGO_GOAL_START;
         for (int i = 10; i < goal; i++) ego_state_indices.push_back(i);
-        for (int i = EGO_LANE_START; i < ego_dim; i++) ego_state_indices.push_back(i);
+        for (int i = EGO_LANE_START; i < EGO_FEATURES; i++) ego_state_indices.push_back(i);
         goal_indices = {goal, goal + 1, goal + 4, goal + 5};
         next_goal_indices = {goal + 2, goal + 3, goal + 4, goal + 5};
         reward_pref_indices = {0, 1, 3, 4, 5, 6, 7, 8, 9, 2};
@@ -488,14 +443,14 @@ struct SceneEncoderImpl : torch::nn::Module {
 
         torch::Tensor ego_data = observations.index({
             torch::indexing::Slice(),
-            torch::indexing::Slice(0, ego_dim)});
+            torch::indexing::Slice(0, EGO_FEATURES)});
         torch::Tensor vehicle_data = observations.index({
             torch::indexing::Slice(),
-            torch::indexing::Slice(ego_dim, ego_dim + partner_dim)})
+            torch::indexing::Slice(EGO_FEATURES, EGO_FEATURES + partner_dim)})
             .view({batch, kVehicles, kVehicleDim});
         torch::Tensor road_obs = observations.index({
             torch::indexing::Slice(),
-            torch::indexing::Slice(ego_dim + partner_dim, ego_dim + partner_dim + road_dim)})
+            torch::indexing::Slice(EGO_FEATURES + partner_dim, EGO_FEATURES + partner_dim + road_dim)})
             .view({batch, kRoadObjects, kObjectDim});
 
         torch::Tensor map_data = road_one_hot(road_obs);
@@ -534,8 +489,6 @@ struct SceneEncoderImpl : torch::nn::Module {
         return final_norm->forward(x);
     }
 
-    int64_t ego_dim;
-    int64_t hidden_dim;
     std::vector<int64_t> ego_state_indices;
     std::vector<int64_t> goal_indices;
     std::vector<int64_t> next_goal_indices;
@@ -598,12 +551,8 @@ struct TrajectoryDecoderBlockImpl : torch::nn::Module {
 TORCH_MODULE(TrajectoryDecoderBlock);
 
 struct TrajectoryDecoderImpl : torch::nn::Module {
-    TrajectoryDecoderImpl(
-        const std::vector<int64_t>& action_dims_,
-        int64_t hidden_dim_,
-        int num_blocks,
-        bool predict_waypoints)
-        : action_dims(action_dims_), hidden_dim(hidden_dim_) {
+    TrajectoryDecoderImpl(int64_t hidden_dim_, int num_blocks)
+        : hidden_dim(hidden_dim_) {
         seed = register_parameter(
             "seed",
             torch::randn({1, 1, hidden_dim}) * 0.02);
@@ -617,13 +566,8 @@ struct TrajectoryDecoderImpl : torch::nn::Module {
                 torch::nn::LayerNormOptions({hidden_dim}).elementwise_affine(false)));
         actor = register_module(
             "actor",
-            torch::nn::Linear(hidden_dim, action_dims[0] + action_dims[1]));
+            torch::nn::Linear(hidden_dim, kActionSize));
         value_fn = register_module("value_fn", torch::nn::Linear(hidden_dim, 1));
-        if (predict_waypoints) {
-            waypoints = register_module(
-                "waypoints",
-                torch::nn::Linear(hidden_dim, TORCH_MODEL_WAYPOINT_COUNT * 2 * 2));
-        }
     }
 
     ModelOutput forward(const torch::Tensor& encoder_outputs) {
@@ -636,55 +580,33 @@ struct TrajectoryDecoderImpl : torch::nn::Module {
         torch::Tensor flat = x.reshape({-1, hidden_dim});
         torch::Tensor action = actor->forward(flat);
         ModelOutput output;
-        output.logits = action.split(action_dims, 1);
+        output.logits = action.split(kActionDims, 1);
         output.value = value_fn->forward(flat);
-        if (waypoints) {
-            // Python's [..., 0] selects the mean, not the predicted scale.
-            output.waypoint_means = waypoints->forward(flat)
-                .view({-1, TORCH_MODEL_WAYPOINT_COUNT, 2, 2})
-                .select(3, 0);
-        }
         return output;
     }
 
-    std::vector<int64_t> action_dims;
     int64_t hidden_dim;
     torch::Tensor seed;
     torch::nn::ModuleList blocks{nullptr};
     torch::nn::LayerNorm final_norm{nullptr};
     torch::nn::Linear actor{nullptr};
     torch::nn::Linear value_fn{nullptr};
-    torch::nn::Linear waypoints{nullptr};
 };
 
 TORCH_MODULE(TrajectoryDecoder);
 
 struct WayformerImpl : torch::nn::Module {
-    WayformerImpl(
-        int64_t ego_dim_,
-        int64_t hidden_dim_,
-        int encoder_blocks,
-        int decoder_blocks,
-        const std::vector<int64_t>& action_dims_,
-        bool predict_waypoints)
-        : ego_dim(ego_dim_),
-          hidden_dim(hidden_dim_),
-          action_dims(action_dims_) {
-        encoder = register_module(
-            "encoder",
-            SceneEncoder(ego_dim, hidden_dim, encoder_blocks));
-        decoder = register_module(
-            "decoder",
-            TrajectoryDecoder(action_dims, hidden_dim, decoder_blocks, predict_waypoints));
+    WayformerImpl() {
+        // Match the Wayformer architecture in ocean/torch.py.
+        constexpr int64_t hidden_dim = 128;
+        encoder = register_module("encoder", SceneEncoder(hidden_dim, 2));
+        decoder = register_module("decoder", TrajectoryDecoder(hidden_dim, 1));
     }
 
     ModelOutput forward_eval(const torch::Tensor& observations) {
         return decoder->forward(encoder->forward(observations));
     }
 
-    int64_t ego_dim;
-    int64_t hidden_dim;
-    std::vector<int64_t> action_dims;
     SceneEncoder encoder{nullptr};
     TrajectoryDecoder decoder{nullptr};
 };
@@ -702,19 +624,15 @@ struct TorchModel {
     ModelKind kind;
     torch::Device device{torch::kCPU};
     int64_t num_agents;
-    int64_t obs_dim;
-    std::vector<int64_t> action_dims;
     DriveRecurrent drive{nullptr};
     Wayformer wayformer{nullptr};
     torch::Tensor values;
-    torch::Tensor waypoint_means;
 };
 
 extern "C" TorchModel* torch_model_load(
     const char* model_path,
     const char* model_name,
-    int num_agents,
-    int dynamics_model) {
+    int num_agents) {
     try {
         if (model_path == nullptr || model_name == nullptr) {
             throw std::runtime_error("model path and model name are required");
@@ -728,46 +646,17 @@ extern "C" TorchModel* torch_model_load(
 
         std::string name(model_name);
         if (name == "Drive") {
-            int64_t ego_dim = dim1(state, "policy.ego_encoder.0.weight");
-            if (ego_dim != drive_ego_features(dynamics_model)) {
-                throw std::runtime_error("Drive checkpoint uses an incompatible ego observation layout");
-            }
             int64_t input_size = dim0(state, "policy.ego_encoder.0.weight");
             int64_t hidden_size = dim0(state, "policy.shared_embedding.1.weight");
-            int64_t action_size = dim0(state, "policy.actor.weight");
-            net->action_dims = action_dims_from_size(action_size, dynamics_model);
-            net->obs_dim = ego_dim + kVehicles * kVehicleDim + kRoadObjects * kObjectDim;
             net->kind = ModelKind::Drive;
-            net->drive = DriveRecurrent(
-                ego_dim,
-                input_size,
-                hidden_size,
-                net->action_dims,
-                num_agents);
+            net->drive = DriveRecurrent(input_size, hidden_size);
             load_module_parameters(*net->drive, state);
             net->drive->to(net->device);
             net->drive->reset_state(num_agents, net->device);
             net->drive->eval();
         } else if (name == "Wayformer") {
-            int64_t hidden_dim = dim0(state, "encoder.map_proj.0.weight");
-            int64_t ego_state_dim = dim1(state, "encoder.ego_state_proj.0.weight");
-            int64_t ego_dim = drive_ego_features(dynamics_model);
-            if (ego_state_dim != ego_dim - 16 || dim1(state, "encoder.reward_pref_proj.0.weight") != 10) {
-                throw std::runtime_error("Wayformer checkpoint uses an incompatible ego observation layout");
-            }
-            int64_t action_size = dim0(state, "decoder.actor.weight");
-            int encoder_blocks = count_indexed_prefix(state, "encoder.blocks.");
-            int decoder_blocks = count_indexed_prefix(state, "decoder.blocks.");
-            net->action_dims = action_dims_from_size(action_size, dynamics_model);
-            net->obs_dim = ego_dim + kVehicles * kVehicleDim + kRoadObjects * kObjectDim;
             net->kind = ModelKind::Wayformer;
-            net->wayformer = Wayformer(
-                ego_dim,
-                hidden_dim,
-                encoder_blocks,
-                decoder_blocks,
-                net->action_dims,
-                state.count("decoder.waypoints.weight") != 0);
+            net->wayformer = Wayformer();
             load_module_parameters(*net->wayformer, state);
             net->wayformer->to(net->device);
             net->wayformer->eval();
@@ -791,7 +680,6 @@ extern "C" void torch_model_forward(TorchModel* net, float* observations, int* a
         return;
     }
     net->values = torch::Tensor();
-    net->waypoint_means = torch::Tensor();
     if (observations == nullptr || actions == nullptr) {
         return;
     }
@@ -800,7 +688,7 @@ extern "C" void torch_model_forward(TorchModel* net, float* observations, int* a
         torch::NoGradGuard no_grad;
         torch::Tensor obs = torch::from_blob(
             observations,
-            {net->num_agents, net->obs_dim},
+            {net->num_agents, kObsDim},
             torch::TensorOptions().dtype(torch::kFloat32));
         obs = obs.to(net->device);
 
@@ -820,9 +708,6 @@ extern "C" void torch_model_forward(TorchModel* net, float* observations, int* a
                     static_cast<int>(selected_ptr[agent]);
             }
         }
-        if (output.waypoint_means.defined()) {
-            net->waypoint_means = output.waypoint_means.to(torch::kCPU).contiguous();
-        }
         net->values = output.value.to(torch::kCPU).contiguous();
     } catch (const c10::Error& e) {
         std::fprintf(stderr, "torch_model_forward failed: %s\n", e.what_without_backtrace());
@@ -836,13 +721,6 @@ extern "C" const float* torch_model_values(const TorchModel* net) {
         return nullptr;
     }
     return net->values.data_ptr<float>();
-}
-
-extern "C" const float* torch_model_waypoint_means(const TorchModel* net) {
-    if (net == nullptr || !net->waypoint_means.defined()) {
-        return nullptr;
-    }
-    return net->waypoint_means.data_ptr<float>();
 }
 
 extern "C" void torch_model_free(TorchModel* net) {

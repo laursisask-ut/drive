@@ -36,6 +36,7 @@ import pufferlib.vector
 import pufferlib.pytorch
 from pufferlib.ocean.drive.drive import Drive
 from pufferlib.ocean.drive.mapgen import agents_per_generated_map
+from pufferlib.ocean.drive.observation import JERK_LONG, JERK_LAT
 
 try:
     from pufferlib import _C
@@ -75,16 +76,10 @@ TABLE_METRIC_KEYS = {
     "stop_line_counts",
     "comfort_violation_counts",
     "lane_center_offset_counts",
-    "acceleration_action_counts",
-    "steering_action_counts",
+    "longitudinal_jerk_action_counts",
+    "lateral_jerk_action_counts",
     "speed_counts",
 }
-
-DRIVE_CLASSIC_ACCELERATION_VALUES = [-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0]
-DRIVE_CLASSIC_STEERING_VALUES = [
-    -0.667, -0.5, -0.333, -0.167, -0.08, -0.01, 0.0,
-    0.01, 0.08, 0.167, 0.333, 0.5, 0.667,
-]
 
 YIELD_VALIDATION_MAP_COUNT = 64
 DRIVE_STEPS_PER_SECOND = 10
@@ -373,8 +368,8 @@ class PuffeRL:
         self.stop_line_counts = np.zeros((100,), np.int64)
         self.comfort_violation_counts = np.zeros((100,), np.int64)
         self.lane_center_offset_counts = np.zeros((10000,), np.int64)
-        self.acceleration_action_counts = np.zeros((7,), np.int64)
-        self.steering_action_counts = np.zeros((13,), np.int64)
+        self.longitudinal_jerk_action_counts = np.zeros(len(JERK_LONG), np.int64)
+        self.lateral_jerk_action_counts = np.zeros(len(JERK_LAT), np.int64)
         self.speed_counts = np.zeros((100,), np.int64)
         self.last_table_metrics_sent_epoch = 0
         self.losses = {}
@@ -431,11 +426,11 @@ class PuffeRL:
         if key == "lane_center_offset_counts":
             self.lane_center_offset_counts += value
             return True
-        if key == "acceleration_action_counts":
-            self.acceleration_action_counts += value
+        if key == "longitudinal_jerk_action_counts":
+            self.longitudinal_jerk_action_counts += value
             return True
-        if key == "steering_action_counts":
-            self.steering_action_counts += value
+        if key == "lateral_jerk_action_counts":
+            self.lateral_jerk_action_counts += value
             return True
         if key == "speed_counts":
             self.speed_counts += value
@@ -1123,8 +1118,10 @@ class PuffeRL:
             logs["stop_line_counts"] = self.create_stop_line_counts_table()
             logs["comfort_violation_counts"] = self.create_comfort_violation_counts_table()
             logs["lane_center_offset_counts"] = self.create_lane_center_offset_counts_table()
-            logs["acceleration_action_counts"] = self.create_acceleration_action_counts_table()
-            logs["steering_action_counts"] = self.create_steering_action_counts_table()
+            logs["longitudinal_jerk_action_counts"] = self.create_jerk_action_counts_table(
+                JERK_LONG, self.longitudinal_jerk_action_counts)
+            logs["lateral_jerk_action_counts"] = self.create_jerk_action_counts_table(
+                JERK_LAT, self.lateral_jerk_action_counts)
             logs["speed_counts"] = self.create_speed_counts_table()
             self.last_table_metrics_sent_epoch = self.epoch
 
@@ -1194,21 +1191,11 @@ class PuffeRL:
 
         return wandb.Table(data=data, columns=["lateral_offset", "lane_center_bias", "n"], log_mode="MUTABLE")
 
-    def create_acceleration_action_counts_table(self):
-        data = []
-        for action, acceleration in enumerate(DRIVE_CLASSIC_ACCELERATION_VALUES):
-            data.append([action, acceleration, self.acceleration_action_counts[action]])
-        self.acceleration_action_counts[:] = 0
-
-        return wandb.Table(data=data, columns=["action", "acceleration", "n"], log_mode="MUTABLE")
-
-    def create_steering_action_counts_table(self):
-        data = []
-        for action, steering in enumerate(DRIVE_CLASSIC_STEERING_VALUES):
-            data.append([action, steering, self.steering_action_counts[action]])
-        self.steering_action_counts[:] = 0
-
-        return wandb.Table(data=data, columns=["action", "steering", "n"], log_mode="MUTABLE")
+    @staticmethod
+    def create_jerk_action_counts_table(values, counts):
+        data = [[action, jerk, counts[action]] for action, jerk in enumerate(values)]
+        counts[:] = 0
+        return wandb.Table(data=data, columns=["action", "jerk_m_s3", "n"], log_mode="MUTABLE")
 
     def create_speed_counts_table(self):
         data = []

@@ -431,7 +431,6 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
         : conf.deterministic_agent_selection;
 
     Drive env = {
-        .dynamics_model = conf.dynamics_model,
         .reward_vehicle_collision = conf.reward_vehicle_collision,
         .reward_offroad_collision = conf.reward_offroad_collision,
         .reward_ade = conf.reward_ade,
@@ -498,7 +497,7 @@ int eval_gif(const char* map_name, const char* policy_name, const char* model_pa
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIDDEN);
 
     printf("Active agents in map: %d\n", env.active_agent_count);
-    TorchModel* net = torch_model_load(model_path, model_name, env.active_agent_count, env.dynamics_model);
+    TorchModel* net = torch_model_load(model_path, model_name, env.active_agent_count);
     if (net == NULL) {
         fprintf(stderr, "Error: failed to load model %s from %s\n", model_name, model_path);
         CloseWindow();

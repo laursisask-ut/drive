@@ -38,16 +38,6 @@ static const char *DISPLAY_REWARD_LABELS[DISPLAY_REWARD_COMPONENT_COUNT] = {
     "Reverse",
 };
 
-static const float DISPLAY_ACCELERATION_VALUES[7] = {
-    -5.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 4.0f,
-};
-
-static const float DISPLAY_STEERING_VALUES[13] = {
-    -0.667f, -0.500f, -0.333f, -0.167f, -0.08f, -0.01f, 0.000f,
-    0.01f, 0.08f, 0.167f, 0.333f, 0.500f, 0.667f,
-};
-
-
 static Color traffic_light_color_from_obs(float value) {
     if (value <= -0.75f) {
         return DARKGRAY;
@@ -195,9 +185,7 @@ int main(int argc, char *argv[]) {
     const int other_agent_count = 63;
     const int road_segment_count = 200;
     const int ego_dim = max_obs - other_agent_count * 7 - road_segment_count * 7;
-    const int has_reverse_flag = ego_dim == drive_ego_features(0) || ego_dim == drive_ego_features(1);
-    const int has_goal_speed = has_reverse_flag || ego_dim == 101 || ego_dim == 104;
-    if (!has_goal_speed && ego_dim != 100 && ego_dim != 103) {
+    if (ego_dim != EGO_FEATURES) {
         fprintf(stderr, "unsupported replay layout: ego_dim=%d\n", ego_dim);
         fclose(file);
         return 1;
@@ -244,6 +232,15 @@ int main(int argc, char *argv[]) {
     free(compressed);
     if (decoded != (int)uncompressed_bytes) {
         fprintf(stderr, "failed to decompress obs data\n");
+        fclose(file);
+        free(obs_buf);
+        return 1;
+    }
+    // Legacy jerk recordings also had 105 ego fields, with length in the
+    // slot that now holds the binary reverse flag.
+    float reverse = obs_buf[EGO_REVERSE_ENABLED_IDX];
+    if (reverse != 0.0f && reverse != 1.0f) {
+        fprintf(stderr, "expected a jerk replay with wheelbase\n");
         fclose(file);
         free(obs_buf);
         return 1;
@@ -481,15 +478,17 @@ int main(int argc, char *argv[]) {
         rlScalef(-1, 1, 1);
         float collision_reward_coefficient = obs[t][0];
         float current_speed_kmh = speed_kmh(obs[t][10]);
-        float steering_angle_degrees = obs[t][11] * 0.667f * 180.0f / PI;
-        float max_speed_kmh = speed_kmh(obs[t][12]);
-        const float* dimensions = &obs[t][13 + has_reverse_flag];
-        float width = dimensions[0] * 15.0f;
-        float length = dimensions[1] * 30.0f;
-        float goal_radius = dimensions[2] * 3.0f;
-        // Older replays have a fixed 1 m/s limit and omit the speed field.
-        float goal_speed = has_goal_speed ? dimensions[3] * MAX_GOAL_SPEED : 1.0f;
-        const float* goals = dimensions + 3 + has_goal_speed;
+        float steering_angle_degrees = obs[t][11] * MAX_STEERING_ANGLE * 180.0f / PI;
+        float desired_long = obs[t][EGO_DESIRED_A_LONG_IDX];
+        desired_long *= desired_long < 0 ? -MIN_DESIRED_A_LONG : MAX_DESIRED_A_LONG;
+        float desired_lat = obs[t][EGO_DESIRED_A_LAT_IDX] * MAX_DESIRED_A_LAT;
+        float max_speed_kmh = speed_kmh(obs[t][EGO_MAX_SPEED_IDX]);
+        float width = obs[t][EGO_WIDTH_IDX] * 15.0f;
+        float length = obs[t][EGO_LENGTH_IDX] * MAX_VEH_LEN;
+        float wheelbase = obs[t][EGO_WHEELBASE_IDX] * MAX_VEH_LEN;
+        float goal_radius = obs[t][EGO_GOAL_RADIUS_IDX] * 3.0f;
+        float goal_speed = obs[t][EGO_GOAL_SPEED_IDX] * MAX_GOAL_SPEED;
+        const float* goals = &obs[t][EGO_GOAL_START];
         float goal_x = goals[0] / 0.005f;
         float goal_y = goals[1] / 0.005f;
         float next_goal_x = goals[2] / 0.005f;
@@ -544,7 +543,7 @@ int main(int argc, char *argv[]) {
 
         // History XY pairs are newest first, in the current ego frame.
         // A thicker stroke stays distinct when it follows the centerline exactly.
-        const float* history = goals + 9;
+        const float* history = &obs[t][EGO_HISTORY_START];
         Vector2 previous = {0.0f, 0.0f};
         for (int k = 0; k < 10; k++) {
             Vector2 position = {
@@ -571,7 +570,7 @@ int main(int argc, char *argv[]) {
             if (rel_x == 0 && rel_y == 0) continue;
 
             float other_width = other_car_obs[2] * 15.0f;
-            float other_length = other_car_obs[3] * 30.0f;
+            float other_length = other_car_obs[3] * MAX_VEH_LEN;
             float rel_heading_x = other_car_obs[4];
             float rel_heading_y = other_car_obs[5];
             // float other_speed = other_car_obs[6] * 27.7f;
@@ -600,22 +599,15 @@ int main(int argc, char *argv[]) {
         DrawText(TextFormat("Vehicle max speed: %.1f km/h", max_speed_kmh), 10, 79, 18, WHITE);
         DrawText(TextFormat("Road speed limit: %ld km/h", lroundf(road_speed_limit_kmh)), 10, 102, 18, WHITE);
         DrawText(TextFormat("Steering angle: %+05.1f deg", steering_angle_degrees), 10, 125, 18, WHITE);
-        int acceleration_index = action_values[t * action_component_count];
-        int steering_index = action_values[t * action_component_count + 1];
-
-        if (steering_index >= 0 && steering_index < (int)(sizeof(DISPLAY_STEERING_VALUES) / sizeof(DISPLAY_STEERING_VALUES[0]))) {
-            float steering_degrees = DISPLAY_STEERING_VALUES[steering_index] * 180.0f / PI;
-            DrawText(TextFormat("Steering action: %+05.1f deg", steering_degrees), 10, 148, 18, WHITE);
-        } else {
-            DrawText("Steering action: N/A", 10, 148, 18, WHITE);
+        int longitudinal = action_values[t * action_component_count];
+        int lateral = action_values[t * action_component_count + 1];
+        if ((unsigned)longitudinal < JERK_LONG_BINS && (unsigned)lateral < JERK_LAT_BINS) {
+            DrawText(TextFormat("Longitudinal jerk: %+.2f m/s^3", JERK_LONG[longitudinal]), 10, 148, 18, WHITE);
+            DrawText(TextFormat("Lateral jerk: %+.2f m/s^3", JERK_LAT[lateral]), 10, 171, 18, WHITE);
         }
-
-        if (acceleration_index >= 0 && acceleration_index < (int)(sizeof(DISPLAY_ACCELERATION_VALUES) / sizeof(DISPLAY_ACCELERATION_VALUES[0]))) {
-            float acceleration_ms = DISPLAY_ACCELERATION_VALUES[acceleration_index];
-            DrawText(TextFormat("Acceleration action: %+0.2f m/s^2", acceleration_ms), 10, 171, 18, WHITE);
-        } else {
-            DrawText("Acceleration action: N/A", 10, 171, 18, WHITE);
-        }
+        DrawText(TextFormat("Desired long. accel: %+.2f m/s^2", desired_long), 10, 286, 18, WHITE);
+        DrawText(TextFormat("Desired lat. accel: %+.2f m/s^2", desired_lat), 10, 309, 18, WHITE);
+        DrawText(TextFormat("Wheelbase: %.2f m", wheelbase), 10, 332, 18, WHITE);
 
         if (remaining_goals >= 2) {
             DrawText("Goals remaining: 2+", 10, 194, 18, WHITE);
@@ -625,8 +617,7 @@ int main(int argc, char *argv[]) {
 
         DrawText(TextFormat("Road points: %d", valid_road_points), 10, 217, 18, WHITE);
         DrawText(TextFormat("Goal speed limit: %.2f m/s", goal_speed), 10, 240, 18, WHITE);
-        if (has_reverse_flag)
-            DrawText(obs[t][EGO_REVERSE_ENABLED_IDX] ? "Reverse enabled" : "Reverse disabled", 10, 263, 18, WHITE);
+        DrawText(obs[t][EGO_REVERSE_ENABLED_IDX] ? "Reverse enabled" : "Reverse disabled", 10, 263, 18, WHITE);
 
         const int table_x = 420;
         const int table_y = 8;

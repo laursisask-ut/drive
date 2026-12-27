@@ -10,7 +10,6 @@
 typedef struct
 {
     int action_type;
-    int dynamics_model;
     float reward_vehicle_collision;
     float reward_offroad_collision;
     float reward_vehicle_collision_post_respawn;
@@ -45,15 +44,6 @@ static int handler(
         } else {
             printf("Warning: Unknown action_type value '%s', defaulting to DISCRETE\n", value);
             env_config->action_type = 0;  // Default to DISCRETE
-        }
-    } else if (MATCH("env", "dynamics_model")) {
-        if (strcmp(value, "\"classic\"") == 0 || strcmp(value, "classic") == 0) {
-            env_config->dynamics_model = 0;  // CLASSIC
-        } else if (strcmp(value, "\"jerk\"") == 0 || strcmp(value, "jerk") == 0) {
-            env_config->dynamics_model = 1;  // JERK
-        } else {
-            printf("Warning: Unknown dynamics_model value '%s', defaulting to JERK\n", value);
-            env_config->dynamics_model = 1;  // Default to JERK
         }
     } else if (MATCH("env", "use_goal_generation")) {
         env_config->use_goal_generation = (strcmp(value, "True") == 0) ? 1 : 0;

@@ -133,8 +133,10 @@ class Entity(Structure):
         ("observation_errors_enabled", c_int),
         ("hide_other_vehicles_fraction", c_float),
         ("friction_coefficient", c_float),
-        ("acceleration_shifts", c_float * 7),
-        ("steering_shifts", c_float * 13),
+        ("acceleration_gain", c_float),
+        ("steering_gain", c_float),
+        ("desired_a_long", c_float),
+        ("desired_a_lat", c_float),
         # Actuator state and limits
         ("a_long", c_float),
         ("a_lat", c_float),

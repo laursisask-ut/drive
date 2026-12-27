@@ -442,12 +442,6 @@ static void place_obstacles(Entity* data, const Geometry& g, Occupancy& occupied
     }
 }
 
-template <size_t N>
-static void sample_action_shifts(float (&shifts)[N], const float (&values)[N], Random& rng) {
-    for (size_t i = 0; i < N; ++i)
-        shifts[i] = values[i] == 0.0f ? 0.0f : values[i] * rng.uniform(-0.1, 0.1);
-}
-
 static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
     e.max_speed = std::get<1>(profile) * (1 + rng.uniform(-0.1, 0.1)) / 3.6;
     e.reverse_enabled = rng.unit() < std::get<3>(profile);
@@ -471,8 +465,8 @@ static void sample_parameters(Entity& e, const Profile& profile, Random& rng) {
     e.observation_errors_enabled = rng.unit() < 0.25;
     e.hide_other_vehicles_fraction = rng.uniform(0.01, 0.04);
     e.friction_coefficient = rng.uniform(0.7, 1.3);
-    sample_action_shifts(e.acceleration_shifts, ACCELERATION_VALUES, rng);
-    sample_action_shifts(e.steering_shifts, STEERING_VALUES, rng);
+    e.acceleration_gain = rng.uniform(0.9, 1.1);
+    e.steering_gain = rng.uniform(0.9, 1.1);
     e.wheelbase = rng.uniform(0.55, 0.65) * e.length;
     e.low_steering_rate = 0.018 * rng.uniform(0.8, 1.2);
     e.high_steering_rate = 0.033 * rng.uniform(0.8, 1.2);

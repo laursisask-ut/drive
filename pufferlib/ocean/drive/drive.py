@@ -8,7 +8,7 @@ import time
 import pufferlib
 from pufferlib.ocean.drive import binding
 from pufferlib.ocean.drive.mapgen import generate_map, agents_per_generated_map
-from pufferlib.ocean.drive.observation import OBS_REF_WORDS, ego_features
+from pufferlib.ocean.drive.observation import ACTION_DIMS, EGO_FEATURES, OBS_REF_WORDS
 
 
 _road_tables = None
@@ -41,7 +41,6 @@ class Drive(pufferlib.PufferEnv):
         num_maps=100,
         num_agents=agents_per_generated_map,
         action_type="discrete",
-        dynamics_model="classic",
         dynamic_map_generation=True,
         all_maps_exactly_once=False,
         control_all_agents=False,
@@ -57,6 +56,8 @@ class Drive(pufferlib.PufferEnv):
         observation_refs=False,
     ):
         # env
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be finite and positive")
         self.dt = dt
         self.render_mode = render_mode
         self.num_maps = num_maps
@@ -70,14 +71,13 @@ class Drive(pufferlib.PufferEnv):
         self.control_non_vehicles = control_non_vehicles
         self.use_goal_generation = use_goal_generation
         self.resample_frequency = resample_frequency
-        self.dynamics_model = dynamics_model
 
         if isinstance(resample_frequency, list):
             resample_frequency = random.Random(seed).choice(resample_frequency)
             scenario_length = self.scenario_length = self.resample_frequency = resample_frequency
 
         # Observation space calculation
-        self.ego_features = ego_features(dynamics_model)
+        self.ego_features = EGO_FEATURES
         self.num_obs = self.ego_features + (63 * 7 + 200 * 7)
 
         self.single_observation_space = gymnasium.spaces.Box(low=-np.inf, high=np.inf, shape=(self.num_obs,), dtype=np.float32)
@@ -85,14 +85,9 @@ class Drive(pufferlib.PufferEnv):
         self.artifact_dir = artifact_dir
         self.start_time = time.monotonic()
 
-        # Action space depends on both action_type and dynamics_model
+        # Both encodings command longitudinal and lateral jerk.
         if action_type == "discrete":
-            if dynamics_model == "classic":
-                self.single_action_space = gymnasium.spaces.MultiDiscrete([7, 13])
-            elif dynamics_model == "jerk":
-                self.single_action_space = gymnasium.spaces.MultiDiscrete([4, 3])
-            else:
-                raise ValueError(f"dynamics_model must be 'classic' or 'jerk'. Got: {dynamics_model}")
+            self.single_action_space = gymnasium.spaces.MultiDiscrete(ACTION_DIMS)
         elif action_type == "continuous":
             self.single_action_space = gymnasium.spaces.Box(low=-1, high=1, shape=(2,), dtype=np.float32)
         else:

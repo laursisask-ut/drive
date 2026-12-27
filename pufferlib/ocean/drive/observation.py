@@ -1,14 +1,29 @@
-"""Shared Drive observation layout. Keep in sync with observation.h."""
+"""Shared Drive policy interface. Keep in sync with observation.h."""
 
+JERK_LONG = (-15.0, -4.0, 0.0, 4.0)  # m/s³
+JERK_LAT = (-4.0, 0.0, 4.0)
+ACTION_DIMS = (len(JERK_LONG), len(JERK_LAT))
+MIN_DESIRED_A_LONG = -5.0
+MAX_DESIRED_A_LONG = 4.0
+MAX_DESIRED_A_LAT = 4.0
+MAX_STEERING_ANGLE = 0.667
+
+MAX_VEH_LEN = 30.0  # m
 MAX_GOAL_SPEED = 3.0  # m/s
-REVERSE_ENABLED_IDX = 13
-GOAL_SPEED_IDX = 17
+DESIRED_A_LONG_IDX = 12
+DESIRED_A_LAT_IDX = 13
+MAX_SPEED_IDX = 14
+REVERSE_ENABLED_IDX = 15
+WIDTH_IDX = 16
+LENGTH_IDX = 17
+WHEELBASE_IDX = 18
+GOAL_RADIUS_IDX = 19
+GOAL_SPEED_IDX = 20
 GOAL_START = GOAL_SPEED_IDX + 1
 LANE_START = GOAL_START + 6
 HISTORY_START = LANE_START + 3
 HISTORY_CAPACITY = 60
-CLASSIC_EGO_FEATURES = HISTORY_START + 75
-
+EGO_FEATURES = HISTORY_START + 75
 
 PARTNER_TOKENS = 63
 ROAD_TOKENS = 200
@@ -24,11 +39,3 @@ OBS_REF_WORDS = OBS_REF_HEADER_WORDS + OBS_REF_BITMASK_WORDS
 OBS_REF_BITS = OBS_REF_BITMASK_WORDS * 32
 OBS_REF_OVERFLOW = 0x10000
 OBS_REF_VALID = 0x20000
-
-
-def ego_features(dynamics_model="classic"):
-    if dynamics_model == "classic":
-        return CLASSIC_EGO_FEATURES
-    if dynamics_model == "jerk":
-        return CLASSIC_EGO_FEATURES + 3
-    raise ValueError(f"Unknown dynamics model: {dynamics_model!r}")

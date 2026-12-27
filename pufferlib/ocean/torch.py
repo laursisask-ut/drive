@@ -18,8 +18,7 @@ class Drive(nn.Module):
         super().__init__()
         self.hidden_size = hidden_size
 
-        # Determine ego dimension from environment's dynamics model
-        self.ego_dim = drive_obs.ego_features(env.dynamics_model)
+        self.ego_dim = drive_obs.EGO_FEATURES
 
         self.ego_encoder = nn.Sequential(
             pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
@@ -50,7 +49,7 @@ class Drive(nn.Module):
         if self.is_continuous:
             self.atn_dim = (env.single_action_space.shape[0],) * 2
         else:
-            self.atn_dim = env.single_action_space.nvec.tolist()
+            self.atn_dim = drive_obs.ACTION_DIMS
 
         self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, sum(self.atn_dim)), std=0.01)
         self.value_fn = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 1), std=1)
@@ -150,14 +149,12 @@ class SceneEncoderBlock(torch.nn.Module):
         return x + mlp_out
 
 class SceneEncoder(torch.nn.Module):
-    def __init__(self, ego_dim=drive_obs.ego_features(), hidden_dim=256, num_blocks=4):
+    def __init__(self, hidden_dim=256, num_blocks=4):
         super().__init__()
-        self.ego_dim = ego_dim
-        if ego_dim not in (drive_obs.ego_features("classic"), drive_obs.ego_features("jerk")):
-            raise ValueError(f"Unsupported Drive ego dimension {ego_dim}")
+        self.ego_dim = drive_obs.EGO_FEATURES
         # All pose, speed and selected-command history belongs to this one token.
         goal = drive_obs.GOAL_START
-        self.ego_state_indices = list(range(10, goal)) + list(range(drive_obs.LANE_START, ego_dim))
+        self.ego_state_indices = list(range(10, goal)) + list(range(drive_obs.LANE_START, self.ego_dim))
         self.goal_indices = [goal, goal + 1, goal + 4, goal + 5]
         self.next_goal_indices = [goal + 2, goal + 3, goal + 4, goal + 5]
         self.reward_pref_indices = [0, 1, *range(3, 10), 2]
@@ -250,14 +247,13 @@ class TrajectoryDecoderBlock(torch.nn.Module):
         return x + mlp_out
 
 class TrajectoryDecoder(torch.nn.Module):
-    def __init__(self, action_dim, hidden_dim=256, num_blocks=4):
+    def __init__(self, hidden_dim=256, num_blocks=4):
         super().__init__()
-        self.action_dim = action_dim
         self.hidden_dim = hidden_dim
         self.seed = torch.nn.Parameter(torch.randn((1, 1, hidden_dim)) * 0.02)
         self.blocks = torch.nn.ModuleList([TrajectoryDecoderBlock(hidden_dim=hidden_dim) for _ in range(num_blocks)])
         self.final_norm = torch.nn.LayerNorm(hidden_dim, elementwise_affine=False)
-        self.actor = pufferlib.pytorch.layer_init(torch.nn.Linear(hidden_dim, sum(action_dim)), std=0.01)
+        self.actor = pufferlib.pytorch.layer_init(torch.nn.Linear(hidden_dim, sum(drive_obs.ACTION_DIMS)), std=0.01)
         self.value_fn = pufferlib.pytorch.layer_init(torch.nn.Linear(hidden_dim, 1), std=1)
     
     def forward(self, encoder_outputs):
@@ -271,22 +267,18 @@ class TrajectoryDecoder(torch.nn.Module):
 
     def decode_actions(self, x):
         action = self.actor(x)
-        action = torch.split(action, self.action_dim, dim=1)
+        action = torch.split(action, drive_obs.ACTION_DIMS, dim=1)
         value = self.value_fn(x)
         return action, value
 
 class Wayformer(torch.nn.Module):
 
-    def __init__(self, env=None, ego_dim=None, action_dim=None, compress_padding=True, **kwargs):
+    def __init__(self, env=None, compress_padding=True, **kwargs):
         super().__init__()
         self.compress_padding = compress_padding
         hidden_dim = 128
-        if ego_dim is None:
-            ego_dim = drive_obs.ego_features(env.dynamics_model if env is not None else "classic")
-        if action_dim is None:
-            action_dim = env.single_action_space.nvec.tolist()
-        self.encoder = SceneEncoder(ego_dim=ego_dim, hidden_dim=hidden_dim, num_blocks=2)
-        self.decoder = TrajectoryDecoder(action_dim=action_dim, hidden_dim=hidden_dim, num_blocks=1)
+        self.encoder = SceneEncoder(hidden_dim=hidden_dim, num_blocks=2)
+        self.decoder = TrajectoryDecoder(hidden_dim=hidden_dim, num_blocks=1)
 
     def forward(self, x, state=None):
         if (self.compress_padding and torch.compiler.is_compiling()
