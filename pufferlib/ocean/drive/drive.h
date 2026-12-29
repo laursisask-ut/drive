@@ -64,8 +64,7 @@
 
 // Actuator limits
 #define DEFAULT_ACCELERATION_JERK 4.0f  // m/s³
-#define DEFAULT_BRAKE_RELEASE_JERK 10.0f  // m/s³
-#define HARD_BRAKE_JERK (-8.0f)  // m/s³ for maximum braking
+#define DEFAULT_BRAKE_JERK 10.0f  // m/s³ for applying and releasing the brake
 #define DEFAULT_STEERING_JERK 3.0f  // rad/s²
 
 // collision state
@@ -1325,8 +1324,8 @@ static inline void reset_dynamics(Entity* agent) {
     if (agent->steering_gain == 0.0f) agent->steering_gain = 1.0f;
     if (agent->acceleration_jerk <= 0.0f)
         agent->acceleration_jerk = DEFAULT_ACCELERATION_JERK;
-    if (agent->brake_release_jerk <= 0.0f)
-        agent->brake_release_jerk = DEFAULT_BRAKE_RELEASE_JERK;
+    if (agent->brake_jerk <= 0.0f)
+        agent->brake_jerk = DEFAULT_BRAKE_JERK;
     agent->steering_angle = 0.0f;
     agent->steering_rate = 0.0f;
     if (agent->steering_jerk <= 0.0f)
@@ -3542,7 +3541,7 @@ static inline RateStep integrate_limited_rate(float value, float rate, float tar
             // w * (dt + v/a) - max(v,0)²/a, including a reversal through zero.
             safe_rate = (rise * distance + v * fmaxf(v, 0.0f)) / (rise * dt + v);
         } else {
-            // Hard braking builds faster than it releases. Solve for w using
+            // The brake and the throttle ramp at different jerks. Solve for w using
             // w*dt - (w-v)²/(2*rise) + w²/(2*fall) = remaining speed change.
             float b = rise * dt + v;
             float c = rise * direction * (target - value) + 0.5f * v * v;
@@ -3600,9 +3599,13 @@ static inline float integrate_acceleration_interval(Entity* agent, float speed, 
 }
 
 static inline float step_acceleration(Entity* agent, float speed, float command, bool reversing,
-                                      bool hard_braking, float dt, float* travel) {
+                                      float dt, float* travel) {
     const float jerk = agent->acceleration_jerk > 0.0f ? agent->acceleration_jerk : DEFAULT_ACCELERATION_JERK;
-    const float decrease = hard_braking ? -HARD_BRAKE_JERK : jerk;
+    const float brake = agent->brake_jerk > 0.0f ? agent->brake_jerk : DEFAULT_BRAKE_JERK;
+    // A request against the direction of travel is braking. The brake applies and
+    // releases at the brake jerk; the throttle, forward or reverse, at the normal jerk.
+    const bool braking = reversing ? command > 0.0f : command < 0.0f;
+    const float limit_jerk = braking ? brake : jerk;
     const float limit = acceleration_limit(agent);
     const float request = clip(noisy_acceleration(agent, command), -limit, limit);
 
@@ -3614,7 +3617,7 @@ static inline float step_acceleration(Entity* agent, float speed, float command,
         const bool accelerating = reversing ? command < 0.0f && request < agent->a_long
                                             : command > 0.0f && request > agent->a_long;
         if (accelerating && agent->acceleration_overshoot > 0.0f) {
-            const float ramp_jerk = reversing ? -decrease : jerk;
+            const float ramp_jerk = reversing ? -jerk : jerk;
             agent->acceleration_peak = clip(request + ramp_jerk * agent->acceleration_overshoot, -limit, limit);
         }
     }
@@ -3622,13 +3625,12 @@ static inline float step_acceleration(Entity* agent, float speed, float command,
     *travel = 0.0f;
     float remaining = dt;
     float initial_jerk = 0.0f;
-    // Release only to zero. A positive request then builds at the normal jerk,
-    // even when both phases occur within the same simulation step.
+    // Release only to zero at the brake jerk. A positive request then builds at the
+    // normal jerk, even when both phases occur within the same simulation step.
     if (agent->a_long < 0.0f && command >= 0.0f) {
-        const float release = agent->brake_release_jerk > 0.0f ? agent->brake_release_jerk : DEFAULT_BRAKE_RELEASE_JERK;
-        const float time_to_zero = -agent->a_long / release;
+        const float time_to_zero = -agent->a_long / brake;
         const float ramp = fminf(remaining, time_to_zero);
-        speed = integrate_acceleration_interval(agent, speed, 0.0f, reversing, decrease, release, ramp, travel);
+        speed = integrate_acceleration_interval(agent, speed, 0.0f, reversing, jerk, brake, ramp, travel);
         if (time_to_zero <= remaining) agent->a_long = 0.0f;
         initial_jerk = agent->jerk_long;
         remaining -= ramp;
@@ -3637,17 +3639,17 @@ static inline float step_acceleration(Entity* agent, float speed, float command,
     // Integrate up to the overshoot peak, then return to the requested acceleration.
     const float peak = agent->acceleration_peak;
     if (remaining > 0.0f && peak != 0.0f) {
-        const float ramp_jerk = peak > 0.0f ? jerk : -decrease;
+        const float ramp_jerk = peak > 0.0f ? jerk : -jerk;
         const float time_to_peak = (peak - agent->a_long) / ramp_jerk;
         const float ramp = fminf(remaining, time_to_peak);
-        speed = integrate_acceleration_interval(agent, speed, peak, reversing, decrease, jerk, ramp, travel);
+        speed = integrate_acceleration_interval(agent, speed, peak, reversing, jerk, jerk, ramp, travel);
         if (time_to_peak <= remaining || agent->a_long == peak || agent->jerk_long != ramp_jerk)
             agent->acceleration_peak = 0.0f;
         if (remaining == dt) initial_jerk = agent->jerk_long;
         remaining -= ramp;
     }
     if (remaining > 0.0f)
-        speed = integrate_acceleration_interval(agent, speed, request, reversing, decrease, jerk, remaining, travel);
+        speed = integrate_acceleration_interval(agent, speed, request, reversing, limit_jerk, limit_jerk, remaining, travel);
     if (remaining < dt) {
         agent->jerk_long = initial_jerk;
         *travel = clip(*travel, reversing ? -MAX_REVERSE_SPEED * dt : 0.0f,
@@ -3692,7 +3694,7 @@ static void step_vehicle(Drive* env, int action_idx, Entity* agent, float speed,
     acceleration *= agent->acceleration_gain;
     float travel;
     float new_speed = step_acceleration(agent, reversing ? -speed : speed, acceleration,
-                                        reversing, hard_braking, env->dt, &travel);
+                                        reversing, env->dt, &travel);
     const float actual_long = agent->a_long;
     if (reversing && new_speed == 0.0f) agent->reverse_steps = 0;
     env->logs[action_idx].avg_distance_driven_per_agent += fabsf(travel);

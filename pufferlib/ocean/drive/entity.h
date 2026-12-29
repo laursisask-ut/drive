@@ -105,7 +105,7 @@ struct Entity {
     float jerk_long;          // Actual longitudinal actuator jerk (m/s³).
     float jerk_lat;
     float acceleration_jerk;  // Longitudinal jerk limit (m/s³).
-    float brake_release_jerk; // Positive jerk up to zero acceleration when releasing the brake (m/s³).
+    float brake_jerk;         // Jerk for applying and releasing the brake, on every braking request (m/s³).
     float acceleration_overshoot; // Extra ramp time when speeding up (s). Zero disables it.
     float last_acceleration_command;  // Delayed command before per-step noise (m/s²).
     float acceleration_peak;  // Signed target during the extra ramp, zero when inactive.

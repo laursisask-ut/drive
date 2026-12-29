@@ -143,7 +143,7 @@ class Entity(Structure):
         ("jerk_long", c_float),
         ("jerk_lat", c_float),
         ("acceleration_jerk", c_float),
-        ("brake_release_jerk", c_float),
+        ("brake_jerk", c_float),
         ("acceleration_overshoot", c_float),
         ("last_acceleration_command", c_float),
         ("acceleration_peak", c_float),
